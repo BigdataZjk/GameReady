@@ -2,7 +2,7 @@
 
 Windows 游戏配置便携工具，支持 LOL 配置守护、LOL 与 Steam 账号管理，以及 NAS 账号备份。主程序为便携单 exe，已内置 WeGame 快速填入所需的 FakerInput 驱动安装包，首次使用可在程序内一键安装。
 
-当前版本：**v0.1.26** · [下载 EXE](https://github.com/BigdataZjk/GameReady/releases/latest/download/gameready.exe) · [更新记录](https://github.com/BigdataZjk/GameReady/releases)
+当前版本：**v0.1.27** · [下载 EXE](https://github.com/BigdataZjk/GameReady/releases/latest/download/gameready.exe) · [更新记录](https://github.com/BigdataZjk/GameReady/releases)
 
 ## 下载与使用
 

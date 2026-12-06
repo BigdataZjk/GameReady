@@ -32,6 +32,7 @@ mod backup_settings;
 mod account_store;
 mod steam_cleanup;
 mod lol_accounts;
+mod lol_tools;
 mod wegame;
 mod wegame_page;
 mod wegame_hid;
@@ -352,6 +353,12 @@ fn main() {
             lol_accounts::lol_backup_save,
             lol_accounts::lol_backup_test,
             lol_accounts::lol_backup_sync,
+            lol_tools::lol_tools_snapshot,
+            lol_tools::lol_tools_save_config,
+            lol_tools::lol_tools_stop,
+            lol_tools::lol_tools_buy_champions,
+            lol_tools::lol_tools_disenchant_be,
+            lol_tools::lol_tools_disenchant_oe,
         ])
         .setup(|app| {
             // ③ 系统托盘（关闭到托盘模式的找回入口：双击/菜单"显示主窗口"，菜单"退出"）
@@ -397,6 +404,8 @@ pub struct AppStatus {
     pub steam_root: String,
     pub paths_valid: PathsValid,
     pub lol_guard_on: bool,
+    /// LOL 客户端（LeagueClientUx.exe）是否在运行（用于控制自动化工具入口可用性）
+    pub lol_client_running: bool,
     pub global_cover_on: bool,
     /// steam.exe 是否在运行（写 vdf 前必须退出）
     pub steam_running: bool,
@@ -575,7 +584,7 @@ fn checked_settings() -> Result<Settings, String> {
 
 /// Write beside the destination, then replace it only after the complete write succeeds.
 /// Frequent game-config writes skip fsync; credentials and settings persist before replacement.
-fn atomic_write(path: &Path, bytes: &[u8], durable: bool) -> std::io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8], durable: bool) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
@@ -762,12 +771,12 @@ fn run(app: tauri::AppHandle) {
     let mut sys = System::new_with_specifics(
         RefreshKind::new().with_processes(ProcessRefreshKind::new()),
     );
-    let mut last: Option<(bool, bool, Option<String>)> = None; // 活动账号变化也要刷新列表
+    let mut last: Option<(bool, bool, bool, Option<String>)> = None; // 活动账号变化也要刷新列表
     let mut round: u32 = 0;
     let mut cleanup_error = None;
     loop {
         sys.refresh_processes_specifics(ProcessRefreshKind::new());
-        let (lol, steam) = scan(&sys);
+        let (lol, lol_client, steam) = scan(&sys);
         if !steam {
             if let Ok(_steam_op) = STEAM_OP.try_lock() {
                 if let Ok(root) = steam_root_or_err() {
@@ -780,10 +789,10 @@ fn run(app: tauri::AppHandle) {
             }
         }
         let sid = steam.then(current_account_sid3).flatten();
-        let cur = (lol, steam, sid);
+        let cur = (lol, lol_client, steam, sid);
         if round < WARMUP_ROUNDS || last.as_ref() != Some(&cur) {
-            let _ = app.emit("game-active", json!({ "lol": lol, "steam": steam }));
-            if last.as_ref().is_some_and(|old| old.2 != cur.2) {
+            let _ = app.emit("game-active", json!({ "lol": lol, "lol_client": lol_client, "steam": steam }));
+            if last.as_ref().is_some_and(|old| old.3 != cur.3) {
                 let _ = app.emit("steam-accounts-changed", ());
             }
             last = Some(cur);
@@ -793,19 +802,23 @@ fn run(app: tauri::AppHandle) {
     }
 }
 
-/// 枚举一次进程表，返回 (LOL 活跃, Steam 活跃)；忽略进程名大小写。
-fn scan(sys: &System) -> (bool, bool) {
+/// 枚举一次进程表，返回 (LOL 活跃, LOL 客户端运行中, Steam 活跃)；忽略进程名大小写。
+fn scan(sys: &System) -> (bool, bool, bool) {
     let mut lol = false;
+    let mut lol_client = false;
     let mut steam = false;
     for p in sys.processes().values() {
         let name = p.name();
-        if name.eq_ignore_ascii_case("leagueclient.exe") || name.eq_ignore_ascii_case("league of legends.exe") {
+        if name.eq_ignore_ascii_case("leagueclientux.exe") {
+            lol = true;
+            lol_client = true;
+        } else if name.eq_ignore_ascii_case("leagueclient.exe") || name.eq_ignore_ascii_case("league of legends.exe") {
             lol = true;
         } else if name.eq_ignore_ascii_case("steam.exe") {
             steam = true;
         }
     }
-    (lol, steam)
+    (lol, lol_client, steam)
 }
 
 // 内置配置
@@ -2594,6 +2607,7 @@ pub fn get_status() -> AppStatus {
     AppStatus {
         paths_valid: validate_roots(&lol_root, &steam_root),
         lol_guard_on: GUARD_RUNNING.load(Ordering::Relaxed),
+        lol_client_running: lol_tools::is_lol_client_running(),
         global_cover_on: s.global_cover_on,
         steam_running,
         current_steam_id64: if steam_running {
