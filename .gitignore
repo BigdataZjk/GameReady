@@ -12,6 +12,7 @@
 .env.*
 accounts.json
 lol-accounts.json
+lol_tools.json
 backup-settings.json
 steam-login-times.json
 logs.jsonl

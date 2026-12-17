@@ -103,7 +103,7 @@ pub(crate) fn legacy_backup_at(path: &Path) -> Result<(Config, bool)> {
     Ok((store.config, store.verified))
 }
 fn edit_at<T>(path: &Path, action: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
-    let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = crate::lock_unpoison(&STORE_LOCK, "lol_accounts::STORE_LOCK");
     let mut store = read(path)?;
     let result = action(&mut store)?;
     store.state_version = store.state_version.saturating_add(1);
@@ -111,7 +111,7 @@ fn edit_at<T>(path: &Path, action: impl FnOnce(&mut Store) -> Result<T>) -> Resu
     Ok(result)
 }
 fn load() -> Result<Store> {
-    let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = crate::lock_unpoison(&STORE_LOCK, "lol_accounts::STORE_LOCK");
     read(&path())
 }
 
@@ -152,19 +152,40 @@ fn write_backup_store(path: &Path, store: &Store) -> Result<()> {
     crate::atomic_json(path, &value).map_err(local_error)
 }
 fn load_backup() -> Result<Store> {
-    let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = crate::lock_unpoison(&STORE_LOCK, "lol_accounts::STORE_LOCK");
     let mut store = read(&path())?;
     if apply_shared(&mut store, backup_settings::resolved(Game::Lol)?) { write_backup_store(&path(), &store)?; }
     Ok(store)
 }
-fn edit_backup<T>(action: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
-    let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+fn edit_backup_with_store<T>(action: impl FnOnce(&mut Store) -> Result<T>) -> Result<(T, Store)> {
+    let _guard = crate::lock_unpoison(&STORE_LOCK, "lol_accounts::STORE_LOCK");
     let mut store = read(&path())?;
     apply_shared(&mut store, backup_settings::resolved(Game::Lol)?);
     let result = action(&mut store)?;
     store.state_version = store.state_version.saturating_add(1);
     write_backup_store(&path(), &store)?;
-    Ok(result)
+    Ok((result, store))
+}
+fn edit_backup<T>(action: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+    edit_backup_with_store(action).map(|(value, _)| value)
+}
+fn edit_backup_or_local<T>(action: impl FnOnce(&mut Store) -> Result<T>) -> Result<(T, Store)> {
+    let _guard = crate::lock_unpoison(&STORE_LOCK, "lol_accounts::STORE_LOCK");
+    let p = path();
+    let mut store = read(&p)?;
+    let resolved = backup_settings::resolved(Game::Lol).ok();
+    let has_shared = resolved.is_some();
+    if let Some(shared) = resolved {
+        apply_shared(&mut store, shared);
+    }
+    let result = action(&mut store)?;
+    store.state_version = store.state_version.saturating_add(1);
+    if has_shared {
+        write_backup_store(&p, &store)?;
+    } else {
+        crate::atomic_json(&p, &store).map_err(local_error)?;
+    }
+    Ok((result, store))
 }
 pub(crate) fn wake_shared_settings() { WAKE.notify_one(); }
 fn snapshot(store: &Store) -> Snapshot {
@@ -180,14 +201,17 @@ fn snapshot(store: &Store) -> Snapshot {
         queue, status: store.status.clone(), message: store.message.clone(), last_success_ms: store.last_success_ms,
         next_retry_ms: store.next_retry_ms }
 }
-fn publish() -> Result<Snapshot> {
-    let value = snapshot(&load_backup()?);
+fn publish_store(store: &Store) -> Snapshot {
+    let value = snapshot(store);
     if let Some(app) = APP.get() {
         let mut public = value.clone();
         public.config.password.clear();
         let _ = app.emit("lol-backup-changed", public);
     }
-    Ok(value)
+    value
+}
+fn publish() -> Result<Snapshot> {
+    Ok(publish_store(&load_backup()?))
 }
 fn changed(store: &mut Store) {
     store.revision = store.revision.saturating_add(1);
@@ -203,70 +227,134 @@ fn save_account_at(path: &Path, name: &str, password: &str) -> Result<()> {
         if variants.is_empty() {
             let added_order = store.accounts.values().map(|a| a.added_order).max().unwrap_or(0)
                 .checked_add(1).ok_or_else(|| error("local_error", "账号顺序数据超出范围，原文件未修改", false))?;
-            store.accounts.insert(name.into(), SavedAccount { added_order, ..Default::default() });
-        }
-        for (key, a) in &mut store.accounts {
-            if key.eq_ignore_ascii_case(name) {
-                if a.password != password { a.synced_digest = None; store.manual_pending.remove(&key.to_ascii_lowercase()); }
-                a.password = password.into(); a.updated_ms = now();
+            store.accounts.insert(name.into(), SavedAccount {
+                password: password.into(),
+                favorite: false,
+                added_order,
+                updated_ms: now(),
+                synced_digest: None,
+                extra: BTreeMap::new(),
+            });
+        } else {
+            // 合并大小写重复键：仅保留唯一主 key，保留 favorite 并集、最大 added_order 与扩展字段。
+            let canonical_key = if variants.len() == 1 {
+                variants[0].clone()
+            } else {
+                variants.iter().find(|k| k.as_str() == name).cloned().unwrap_or_else(|| variants[0].clone())
+            };
+            let mut merged_favorite = false;
+            let mut merged_order = 0u64;
+            let mut merged_extra = BTreeMap::new();
+            let mut password_changed = false;
+            let mut preserved_digest = None;
+            let mut digest_updated_ms = i64::MIN;
+            for key in &variants {
+                if let Some(item) = store.accounts.remove(key) {
+                    merged_favorite |= item.favorite;
+                    merged_order = merged_order.max(item.added_order);
+                    if item.password != password {
+                        password_changed = true;
+                    } else if item.synced_digest.is_some() && item.updated_ms >= digest_updated_ms {
+                        preserved_digest = item.synced_digest;
+                        digest_updated_ms = item.updated_ms;
+                    }
+                    for (ek, ev) in item.extra {
+                        merged_extra.entry(ek).or_insert(ev);
+                    }
+                }
             }
+            if password_changed {
+                preserved_digest = None;
+                store.manual_pending.remove(&name.to_ascii_lowercase());
+            }
+            store.accounts.insert(canonical_key, SavedAccount {
+                password: password.into(),
+                favorite: merged_favorite,
+                added_order: merged_order,
+                updated_ms: now(),
+                synced_digest: preserved_digest,
+                extra: merged_extra,
+            });
         }
         changed(store); Ok(())
     })
 }
 
 #[tauri::command]
-pub fn lol_accounts_list() -> Result<Vec<Account>> {
-    Ok(list_accounts(load()?))
+pub async fn lol_accounts_list() -> Result<Vec<Account>> {
+    tauri::async_runtime::spawn_blocking(|| Ok(list_accounts(load()?)))
+        .await
+        .map_err(|_| local_error("读取 LOL 账号列表任务异常结束".into()))?
 }
 fn list_accounts(store: Store) -> Vec<Account> {
-    let mut merged = BTreeMap::<String, (u64, Account)>::new();
+    let mut merged = BTreeMap::<String, (u64, i64, Account)>::new();
     for (name, value) in store.accounts {
         let key = name.to_ascii_lowercase();
-        if let Some((order, existing)) = merged.get_mut(&key) {
-            *order = (*order).max(value.added_order); existing.favorite |= value.favorite;
-        } else { merged.insert(key, (value.added_order, Account { account_name: name, password: value.password, favorite: value.favorite })); }
+        if let Some((order, best_updated, existing)) = merged.get_mut(&key) {
+            *order = (*order).max(value.added_order);
+            existing.favorite |= value.favorite;
+            if value.updated_ms > *best_updated {
+                *best_updated = value.updated_ms;
+                existing.account_name = name;
+                existing.password = value.password;
+            }
+        } else {
+            merged.insert(key, (value.added_order, value.updated_ms, Account { account_name: name, password: value.password, favorite: value.favorite }));
+        }
     }
     let mut accounts: Vec<_> = merged.into_values().collect();
     // Stable sorting retains the legacy alphabetical order for records with no
     // insertion metadata. Edits and favorites never change the insertion order.
-    accounts.sort_by_key(|(order, _)| std::cmp::Reverse(*order));
-    accounts.into_iter().map(|(_, account)| account).collect()
+    accounts.sort_by_key(|(order, _, _)| std::cmp::Reverse(*order));
+    accounts.into_iter().map(|(_, _, account)| account).collect()
 }
 #[tauri::command]
-pub fn lol_account_save(account_name: String, password: String) -> Result<()> {
-    save_account_at(&path(), &account_name, &password)?;
-    let _ = publish(); WAKE.notify_one(); Ok(())
+pub async fn lol_account_save(account_name: String, password: String) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        save_account_at(&path(), &account_name, &password)?;
+        let _ = publish(); WAKE.notify_one(); Ok(())
+    })
+    .await
+    .map_err(|_| local_error("保存 LOL 账号任务异常结束".into()))?
 }
 
 #[tauri::command]
-pub fn lol_account_delete(account_name: String) -> Result<()> {
-    edit_at(&path(), |store| {
-        store.accounts.retain(|key, _| !key.eq_ignore_ascii_case(account_name.trim()));
-        store.manual_pending.remove(&account_name.trim().to_ascii_lowercase());
-        changed(store); store.message = "LOL 账号已删除".into(); Ok(())
-    })?;
-    let _ = publish(); WAKE.notify_one(); Ok(())
+pub async fn lol_account_delete(account_name: String) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        edit_at(&path(), |store| {
+            store.accounts.retain(|key, _| !key.eq_ignore_ascii_case(account_name.trim()));
+            store.manual_pending.remove(&account_name.trim().to_ascii_lowercase());
+            changed(store); store.message = "LOL 账号已删除".into(); Ok(())
+        })?;
+        let _ = publish(); WAKE.notify_one(); Ok(())
+    })
+    .await
+    .map_err(|_| local_error("删除 LOL 账号任务异常结束".into()))?
 }
 #[tauri::command]
-pub fn lol_account_favorite(account_name: String, favorite: bool) -> Result<()> {
-    edit_at(&path(), |store| {
-        let mut found = false;
-        for (key, a) in &mut store.accounts {
-            if key.eq_ignore_ascii_case(account_name.trim()) { a.favorite = favorite; found = true; }
-        }
-        if !found { return Err(error("not_found", "账号已删除，请刷新列表", false)); }
-        Ok(())
+pub async fn lol_account_favorite(account_name: String, favorite: bool) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        edit_at(&path(), |store| {
+            let mut found = false;
+            for (key, a) in &mut store.accounts {
+                if key.eq_ignore_ascii_case(account_name.trim()) { a.favorite = favorite; found = true; }
+            }
+            if !found { return Err(error("not_found", "账号已删除，请刷新列表", false)); }
+            Ok(())
+        })
     })
+    .await
+    .map_err(|_| local_error("更新 LOL 收藏状态任务异常结束".into()))?
 }
 
 #[tauri::command]
 pub async fn lol_account_fill_wegame(account_name: String) -> Result<crate::wegame::FillOutcome> {
     tauri::async_runtime::spawn_blocking(move || {
-        // 点击时重新读取同级 Data，避免使用已修改或已删除账号的列表缓存。
+        // 点击时重新读取同级 Data，避免使用已修改或已删除账号的列表缓存；大小写冲突按最新 updated_ms 取密码。
         let store = load()?;
         let (name, account) = store.accounts.iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(account_name.trim()))
+            .filter(|(name, _)| name.eq_ignore_ascii_case(account_name.trim()))
+            .max_by_key(|(_, a)| a.updated_ms)
             .ok_or_else(|| error("not_found", "账号已删除，请刷新列表", false))?;
         crate::wegame::fill_credentials(name, &account.password)
             .map_err(|message| error("wegame_fill_error", &message, false))
@@ -274,7 +362,11 @@ pub async fn lol_account_fill_wegame(account_name: String) -> Result<crate::wega
 }
 
 #[tauri::command]
-pub fn lol_backup_get() -> Result<Snapshot> { Ok(snapshot(&load_backup()?)) }
+pub async fn lol_backup_get() -> Result<Snapshot> {
+    tauri::async_runtime::spawn_blocking(|| Ok(snapshot(&load_backup()?)))
+        .await
+        .map_err(|_| local_error("读取 LOL 备份状态任务异常结束".into()))?
+}
 
 #[cfg(test)]
 fn target_path(value: &str) -> String {
@@ -291,10 +383,14 @@ fn check_target(a: &Config, b: &Config) -> Result<()> {
     if targets_collide(a, b) { Err(error("config_error", "LOL 与 Steam 备份必须使用不同远程文件，避免账号混写", false)) } else { Ok(()) }
 }
 #[tauri::command]
-pub fn lol_backup_save(config: Config) -> Result<Snapshot> {
-    let settings = backup_settings::legacy_settings(Game::Lol, &config)?;
-    backup_settings::shared_backup_save(settings)?;
-    lol_backup_get()
+pub async fn lol_backup_save(config: Config) -> Result<Snapshot> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = backup_settings::legacy_settings(Game::Lol, &config)?;
+        backup_settings::save_shared_settings(settings)?;
+        Ok(snapshot(&load_backup()?))
+    })
+    .await
+    .map_err(|_| local_error("保存 LOL 备份配置任务异常结束".into()))?
 }
 #[tauri::command]
 pub async fn lol_backup_test(config: Config) -> Result<TestReport> {
@@ -323,13 +419,98 @@ fn acknowledge(store: &mut Store, revision: u64, sent: &[(String, String)]) -> b
     }
     true
 }
+#[derive(Debug, PartialEq, Eq)]
+enum SyncConvergence {
+    Obsolete,
+    Succeeded,
+    VerificationWriteFailed,
+    TransferFailed,
+}
+
+fn has_auto_work(store: &Store) -> bool {
+    if store.blocked || store.status == "config_conflict" {
+        return false;
+    }
+    batch(store, None).iter().any(|(name, _)| {
+        store.config.enabled || store.manual_pending.contains(&name.to_ascii_lowercase())
+    })
+}
+
+fn next_worker_wait(store: &Store, now_ms: i64) -> Option<Duration> {
+    if !has_auto_work(store) {
+        return None;
+    }
+    if store.next_retry_ms > now_ms {
+        let wait_ms = (store.next_retry_ms - now_ms).clamp(1_000, 300_000) as u64;
+        Some(Duration::from_millis(wait_ms))
+    } else if store.next_retry_ms > 0 {
+        Some(Duration::from_secs(1))
+    } else {
+        None
+    }
+}
+
+fn reconcile_sync_result(
+    s: &mut Store,
+    sent_revision: u64,
+    pending: &[(String, String)],
+    result: &Result<()>,
+    verification: &Result<()>,
+) -> SyncConvergence {
+    let config_changed = s.revision != sent_revision
+        || matches!(verification, Err(e) if e.code == "config_changed");
+    if config_changed {
+        if s.status == "syncing" {
+            s.status = if s.config.enabled { "pending" } else { "disabled" }.into();
+            s.message = "同步期间账号或配置已改变，等待重新同步".into();
+        }
+        return SyncConvergence::Obsolete;
+    }
+    match result {
+        Ok(()) => {
+            acknowledge(s, sent_revision, pending);
+            s.failures = 0;
+            s.blocked = false;
+            s.next_retry_ms = 0;
+            s.last_success_ms = Some(now());
+            if let Err(ver_err) = verification {
+                s.verified = false;
+                s.status = ver_err.code.clone();
+                s.message = format!("LOL 账号已同步至 NAS，但更新校验状态失败：{}", ver_err.message);
+                SyncConvergence::VerificationWriteFailed
+            } else {
+                s.verified = true;
+                s.status = "idle".into();
+                s.message = format!("同步成功：已备份 {} 个 LOL 账号", pending.len());
+                SyncConvergence::Succeeded
+            }
+        }
+        Err(e) => {
+            s.verified = false;
+            s.failures = s.failures.saturating_add(1);
+            s.blocked = !e.retryable;
+            s.status = e.code.clone();
+            s.message = e.message.clone();
+            s.next_retry_ms = if e.retryable {
+                now() + i64::from(30 * (1u32 << s.failures.min(4))).min(300) * 1000
+            } else {
+                0
+            };
+            SyncConvergence::TransferFailed
+        }
+    }
+}
+
 async fn sync(force: bool, account: Option<&str>) -> Result<Snapshot> {
     let _sync = SYNC_LOCK.lock().await;
     let _transfer = backup::TRANSFER_LOCK.lock().await;
     let saved = load_backup()?;
     let pending = if force { batch(&saved, account) } else { automatic_batch(&saved) };
     if pending.is_empty() {
-        if force { edit_backup(|s| { s.message = "暂无待同步的 LOL 账号".into(); Ok(()) })?; return publish(); }
+        if force {
+            let (_, updated) = edit_backup_with_store(|s| { s.message = "暂无待同步的 LOL 账号".into(); Ok(()) })?;
+            return Ok(publish_store(&updated));
+        }
         return Ok(snapshot(&saved));
     }
     backup::validate_config(&saved.config)?;
@@ -340,11 +521,11 @@ async fn sync(force: bool, account: Option<&str>) -> Result<Snapshot> {
             Ok(())
         })?;
     }
-    edit_backup(|s| {
+    let (_, syncing_store) = edit_backup_with_store(|s| {
         if s.revision != saved.revision { return Err(error("config_changed", "账号或配置已改变，请重试", false)); }
         s.status = "syncing".into(); s.message = "正在备份 LOL 账号".into(); Ok(())
     })?;
-    publish()?;
+    publish_store(&syncing_store);
     let result = backup::upload_credentials(&saved.config, &CLIENT, &pending, |fingerprint| {
         backup_settings::pin(Game::Lol, &saved.config, fingerprint)?;
         edit_backup(|s| {
@@ -352,29 +533,25 @@ async fn sync(force: bool, account: Option<&str>) -> Result<Snapshot> {
             Ok(())
         })
     }).await;
-    backup_settings::verification(Game::Lol, &saved.config, saved.shared_generation, result.is_ok())?;
-    let mut obsolete = false;
-    edit_backup(|s| {
-        if s.revision != saved.revision { obsolete = true; return Ok(()); }
-        match &result {
-            Ok(()) => {
-                acknowledge(s, saved.revision, &pending);
-                s.verified = true; s.failures = 0; s.blocked = false; s.next_retry_ms = 0;
-                s.last_success_ms = Some(now()); s.status = "idle".into();
-                s.message = format!("同步成功：已备份 {} 个 LOL 账号", pending.len());
-            }
-            Err(e) => {
-                s.verified = false; s.failures = s.failures.saturating_add(1); s.blocked = !e.retryable;
-                s.status = e.code.clone(); s.message = e.message.clone();
-                s.next_retry_ms = if e.retryable { now() + i64::from(30 * (1u32 << s.failures.min(4))).min(300) * 1000 } else { 0 };
-            }
-        }
-        Ok(())
+    let verification = backup_settings::verification(Game::Lol, &saved.config, saved.shared_generation, result.is_ok());
+    // 无论 verification 是否失败，都必须收敛状态、落盘并推送快照，彻底杜绝永卡 syncing。
+    let (convergence, updated_store) = edit_backup_or_local(|s| {
+        Ok(reconcile_sync_result(s, saved.revision, &pending, &result, &verification))
     })?;
-    let snap = publish()?;
-    if obsolete { WAKE.notify_one(); return Err(error("config_changed", "同步期间账号或配置已改变，请重试", false)); }
-    result?;
-    Ok(snap)
+    let snap = publish_store(&updated_store);
+    match convergence {
+        SyncConvergence::Obsolete => {
+            WAKE.notify_one();
+            Err(error("config_changed", "同步期间账号或配置已改变，请重试", false))
+        }
+        SyncConvergence::Succeeded => Ok(snap),
+        SyncConvergence::VerificationWriteFailed => Err(verification.unwrap_err()),
+        SyncConvergence::TransferFailed => {
+            let e = result.unwrap_err();
+            if e.retryable { WAKE.notify_one(); }
+            Err(e)
+        }
+    }
 }
 #[tauri::command]
 pub async fn lol_backup_sync(account: Option<String>) -> Result<Snapshot> { sync(true, account.as_deref()).await }
@@ -382,8 +559,23 @@ pub fn start(app: tauri::AppHandle) {
     let _ = APP.set(app);
     tauri::async_runtime::spawn(async {
         loop {
-            let _ = sync(false, None).await;
-            tokio::select! { _ = WAKE.notified() => (), _ = tokio::time::sleep(Duration::from_secs(15)) => () }
+            let sync_result = sync(false, None).await;
+            let wait = match load_backup() {
+                Ok(store) => next_worker_wait(&store, now()),
+                Err(_) => match sync_result {
+                    Err(e) if e.retryable => Some(Duration::from_secs(30)),
+                    _ => None,
+                },
+            };
+            match wait {
+                Some(duration) => {
+                    tokio::select! {
+                        _ = WAKE.notified() => (),
+                        _ = tokio::time::sleep(duration) => (),
+                    }
+                }
+                None => WAKE.notified().await,
+            }
         }
     });
 }
@@ -492,5 +684,60 @@ mod tests {
         assert!(restored.manual_pending.is_empty());
         save_account_at(&p, "PLAYER", "changed-fixture").unwrap();
         assert!(automatic_batch(&read(&p).unwrap()).is_empty(), "Editing a manually queued credential does not authorize uploading its replacement when auto backup is disabled");
+    }
+
+    #[test]
+    fn case_duplicates_pick_latest_password_on_read_and_deduplicate_on_save() {
+        let f = Fixture::new();
+        let p = f.path();
+        fs::write(&p, br#"{
+            "version": 1,
+            "accounts": {
+                "Alpha": { "password": "old-password", "favorite": false, "added_order": 2, "updated_ms": 100 },
+                "alpha": { "password": "newest-password", "favorite": true, "added_order": 5, "updated_ms": 200 }
+            }
+        }"#).unwrap();
+        // 读取冲突时按最新 updated_ms 取密码，并合并 favorite 与最大 added_order
+        let listed = list_accounts(read(&p).unwrap());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].password, "newest-password");
+        assert!(listed[0].favorite);
+
+        // 保存时自动合并去重为单一键，保留 favorite 并集与最大 added_order
+        save_account_at(&p, "ALPHA", "final-password").unwrap();
+        let saved = read(&p).unwrap();
+        assert_eq!(saved.accounts.len(), 1);
+        let (_, rec) = saved.accounts.iter().next().unwrap();
+        assert_eq!(rec.password, "final-password");
+        assert!(rec.favorite);
+        assert_eq!(rec.added_order, 5);
+    }
+
+    #[test]
+    fn lol_verification_failure_converges_out_of_syncing_and_idle_worker_waits_without_polling() {
+        let mut store = Store::default();
+        store.config.enabled = true;
+        store.revision = 3;
+        store.status = "syncing".into();
+        store.accounts.insert("player".into(), SavedAccount { password: "fixture-pass".into(), ..Default::default() });
+        let pending = batch(&store, None);
+
+        // verification 返回 config_changed -> 收敛退出 syncing
+        let mut s1 = Store { version: 1, accounts: store.accounts.clone(), manual_pending: BTreeSet::new(),
+            config: store.config.clone(), shared_target: String::new(), shared_generation: 0, legacy_config: None,
+            verified: false, revision: 3, state_version: 0, status: "syncing".into(), message: String::new(),
+            last_success_ms: None, failures: 0, blocked: false, next_retry_ms: 0, extra: BTreeMap::new() };
+        assert_eq!(
+            reconcile_sync_result(&mut s1, 3, &pending, &Ok(()), &Err(error("config_changed", "已变化", false))),
+            SyncConvergence::Obsolete
+        );
+        assert_ne!(s1.status, "syncing");
+
+        // verification 写盘失败但传输成功 -> 确认回执并退出 syncing
+        let conv = reconcile_sync_result(&mut store, 3, &pending, &Ok(()), &Err(error("local_error", "磁盘占用", false)));
+        assert_eq!(conv, SyncConvergence::VerificationWriteFailed);
+        assert_eq!(store.status, "local_error");
+        assert!(batch(&store, None).is_empty());
+        assert_eq!(next_worker_wait(&store, 1_000), None);
     }
 }

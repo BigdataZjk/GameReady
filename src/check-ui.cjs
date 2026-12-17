@@ -38,8 +38,43 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
         const event=clone(snapshot); event.config.password='';
         emit('backup-changed',event);
       };
+      const lolToolsDefault = {
+        client_connected: false,
+        client_state: 'disconnected',
+        client_error: null,
+        blue_essence: null,
+        orange_essence: null,
+        champions: [
+          { id: 157, name: '疾风剑豪 亚索', tags: ['Fighter', 'Assassin'], be_price: 4800, original_price: 4800, owned: false },
+          { id: 103, name: '九尾妖狐 阿狸', tags: ['Mage', 'Assassin'], be_price: 6300, original_price: 6300, owned: false },
+          { id: 86, name: '德玛西亚之力 盖伦', tags: ['Fighter', 'Tank'], be_price: 450, original_price: 450, owned: false },
+          { id: 1, name: '黑暗之女 安妮', tags: ['Mage'], be_price: 450, original_price: 450, owned: true },
+          { id: 64, name: 'Lee Sin', tags: ['Fighter', 'Assassin'], be_price: 1350, original_price: 1350, owned: false },
+          { id: 777, name: '封魔剑魂 永恩', tags: ['Assassin', 'Fighter'], be_price: 3150, original_price: 3150, owned: false },
+          { id: 901, name: '炽炎雏龙 斯莫德', tags: ['Marksman', 'Mage'], be_price: 7800, original_price: 7800, owned: false },
+          { id: 412, name: '魂锁典狱长 锤石', tags: ['Support', 'Fighter'], be_price: 4800, original_price: 4800, owned: false }
+        ],
+        priority_champions: [1, 157, 103],
+        fill_cheapest_after_priority: true,
+        stop_on_unaffordable_priority: false,
+        be_loot_count: 5,
+        be_capsule_count: 2,
+        be_shard_count: 4,
+        be_perm_count: 1,
+        be_expected_essence: 1890,
+        oe_loot_count: 9,
+        oe_skin_shard_count: 4,
+        oe_statstone_count: 3,
+        oe_other_count: 2,
+        oe_expected_essence: 2450,
+        oe_expected_essence_no_statstones: 1850,
+        running_task: null
+      };
       window.backupFixture = { snapshot, lolSnapshot, shared, lolAccounts:[], calls: [], accounts: [], loginResult: null, loginError: null,
         generation: 0, operation: null, status: { paths_valid: {}, steam_running: false, lol_guard_on: false },
+        settings: { accent: '#5E8BFF', close_behavior: 'tray', autostart: false, start_minimized: false, global_cover_on: false },
+        failSettings: false, failGuard: false, holdSetPaths: false,
+        lolTools: clone(lolToolsDefault), lolToolsRunSeq: 100, holdLolTask: false, failLolTask: false, holdLolSnapshot: false,
         holdLogin: false, earlyFinal: null, holdStatus: false, statusResolvers: [],
         failSync: false, failSave: false, clipboardText:null, clipboardSequence:0, emit, publish,
         logs:[], holdLogs:false, logResolvers:[], updateDownloads:0,
@@ -136,7 +171,85 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
             if(f.holdStatus) return new Promise(resolve => f.statusResolvers.push(resolve));
             return clone({ ...f.status, steam_operation: f.operation });
           }
-          if(command === 'get_settings') return { accent: '#00e5ff', close_behavior: 'tray' };
+          if(command === 'get_settings') return clone(window.backupFixture.settings);
+          if(command === 'set_settings') {
+            const f = window.backupFixture;
+            if(f.failSettings) throw new Error('fixture settings write error');
+            f.settings = clone(args.settings);
+            return null;
+          }
+          if(command === 'start') {
+            const f = window.backupFixture;
+            if(f.failGuard) throw new Error('fixture guard start error');
+            f.status.lol_guard_on = true;
+            return null;
+          }
+          if(command === 'stop') {
+            const f = window.backupFixture;
+            f.status.lol_guard_on = false;
+            return { count: 42, elapsed_ms: 65000 };
+          }
+          if(command === 'set_paths') {
+            const f = window.backupFixture;
+            if(f.holdSetPaths) await new Promise(resolve => f.releaseSetPaths = resolve);
+            const lolOk = !args.lolRoot || !args.lolRoot.includes('invalid');
+            const steamOk = !args.steamRoot || !args.steamRoot.includes('invalid');
+            f.status = {
+              ...f.status,
+              lol_root: args.lolRoot || null,
+              steam_root: args.steamRoot || null,
+              paths_valid: { lol: lolOk, steam: steamOk }
+            };
+            return clone({ ...f.status, steam_operation: f.operation });
+          }
+          if(command === 'lol_tools_snapshot') {
+            const f = window.backupFixture;
+            if(f.holdLolSnapshot) await new Promise(resolve => f.releaseLolSnapshot = resolve);
+            return clone(f.lolTools);
+          }
+          if(command === 'lol_tools_save_config') {
+            const f = window.backupFixture;
+            f.lolTools.priority_champions = clone(args.priorityChampions || []);
+            f.lolTools.fill_cheapest_after_priority = !!args.fillCheapestAfterPriority;
+            if(args.stopOnUnaffordablePriority !== undefined) {
+              f.lolTools.stop_on_unaffordable_priority = !!args.stopOnUnaffordablePriority;
+            }
+            return null;
+          }
+          if(command === 'lol_tools_stop') return null;
+          if(command === 'lol_tools_buy_champions' || command === 'lol_tools_disenchant_be' || command === 'lol_tools_disenchant_oe') {
+            const f = window.backupFixture;
+            const runId = ++f.lolToolsRunSeq;
+            const task = command.replace('lol_tools_', '');
+            if(f.failLolTask) throw new Error('fixture LOL tool transport failure');
+            if(f.holdLolTask) {
+              f.activeLolRunId = runId;
+              await new Promise(resolve => f.releaseLolTask = resolve);
+            }
+            const finalPayload = {
+              task,
+              run_id: runId,
+              running: false,
+              finished: true,
+              cancelled: !!f.lolTaskCancelled,
+              done: 2,
+              total: 2,
+              succeeded: f.lolTaskFailed ? 1 : 2,
+              failed: f.lolTaskFailed ? 1 : 0,
+              skipped: 0,
+              essence_delta: command === 'lol_tools_disenchant_oe' ? (args.skipStatstones ? 1850 : 2450) : command === 'lol_tools_disenchant_be' ? 1890 : 0,
+              remaining_essence: command === 'lol_tools_buy_champions' ? 200 : null,
+              phase: 'done',
+              stopping: false,
+              current_item: '亚索',
+              retry_in_secs: null,
+              failure_reasons: f.lolTaskFailed ? ['阿狸：商店暂时繁忙，请稍后重试'] : [],
+              message: f.lolTaskFailed ? '完成 1 项，失败 1 项' : '任务执行完成'
+            };
+            // 先推送事件，再返回相同 run_id 终态结果，严格测试双 Toast / 双刷新去重
+            emit('lol-tools-progress', finalPayload);
+            return finalPayload;
+          }
           if(command === 'accounts_list') {
             if(window.backupFixture.accountsError) throw new Error('fixture Data is temporarily unreadable');
             return clone(window.backupFixture.accounts);
@@ -1115,7 +1228,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     await page.evaluate(()=>location.hash='lol');
     await page.waitForFunction(()=>document.querySelector('#page-lol').classList.contains('show'));
     assert.equal(await page.locator('#page-lol .cover-toggle').count(),0);
-    assert.equal(await page.locator('#lolBtn').evaluate(n=>n.getBoundingClientRect().width),148);
+    assert.equal(await page.locator('#lolBtn').evaluate(n=>n.getBoundingClientRect().width),116);
     async function fixtureLolClipboard(text,fail=false){
       await page.evaluate(async ({text,fail})=>{
         const f=window.backupFixture;f.clipboardText=text;f.clipboardSequence++;f.clipboardFail=fail;
@@ -1381,6 +1494,417 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     await lolCard.getByRole('button',{name:'删除 lol_fixture'}).click();
     await page.waitForFunction(()=>document.querySelectorAll('#lolCards .lol-account').length===7);
     console.log('PASS LOL plaintext accounts: add/edit/delete, favorites, independent targets and single/all sync, failures, overflow layout');
+
+    // ========== 新增自动化回归套件（Obsidian Precision + LOL 自动化工具 + 全应用 P0/P1 清零） ==========
+
+    // 1. LOL 账号复制菜单（独立于 Steam #accountMenu）
+    const firstLolCard = page.locator('#lolCards .lol-account').first();
+    await firstLolCard.click({ button: 'right' });
+    assert.equal(await page.locator('#accountMenu').isVisible(), false);
+    await firstLolCard.locator('.lol-copy-btn').click();
+    await page.locator('#lolCopyMenu').waitFor({ state: 'visible' });
+    await page.locator('#lolCopyMenu [data-lol-copy="account"]').click();
+    await page.waitForFunction(() => window.backupFixture.copied === 'lol_example_0');
+    await firstLolCard.locator('.lol-copy-btn').click();
+    await page.locator('#lolCopyMenu [data-lol-copy="password"]').click();
+    await page.waitForFunction(() => window.backupFixture.copied === 'visible-password-0');
+    console.log('PASS LOL account copy menu copies credentials cleanly without opening Steam context menu');
+
+    // 2. LOL 配置守护启停、一体化统计条与 guard-error 自动恢复
+    await page.evaluate(() => { window.backupFixture.status.lol_guard_on = false; setGuardUI(false); });
+    await page.locator('#lolBtn').click();
+    await page.waitForFunction(() => document.querySelector('#lolBtn').classList.contains('on'));
+    assert.equal(await page.locator('#lolStats').isVisible(), true);
+    await page.evaluate(() => window.backupFixture.emit('guard-stats', { count: 128, elapsed_ms: 90000 }));
+    await page.waitForFunction(() => document.querySelector('#cnt').textContent === '128');
+    assert.equal(await page.locator('#dur').textContent(), '00:01:30');
+    await page.evaluate(() => window.backupFixture.emit('guard-error', { message: '模拟配置文件只读' }));
+    await page.waitForFunction(() => !document.querySelector('#lolBtn').classList.contains('on'));
+    assert.match(await page.locator('#tkTxt').textContent(), /守护已停止：模拟配置文件只读/);
+    await page.locator('#lolBtn').click();
+    await page.waitForFunction(() => document.querySelector('#lolBtn').classList.contains('on'));
+    await page.locator('#lolBtn').click();
+    await page.waitForFunction(() => !document.querySelector('#lolBtn').classList.contains('on'));
+    assert.match(await page.locator('#tkTxt').textContent(), /累计覆盖 42 次/);
+    console.log('PASS LOL config guard toggle, stats strip and guard-error recovery');
+
+    // 3. LOL 自动化工具全链路（三态、双视口零溢出不重叠、预算沙盘、确认卡与永恒星碑保护、2列抽屉动态筛选、队列提效、去重、停止防回弹、回执卡、异常清理）
+    await page.locator('#openLolTools').click();
+    await page.waitForFunction(() => document.querySelector('#page-lol-tools').classList.contains('show'));
+    // 断连态：显示离线提示与已缓存数，禁用执行按钮
+    assert.equal(await page.locator('#lolToolsConnWarn').isVisible(), true);
+    assert.equal(await page.locator('#lolToolsConnWarn').getAttribute('data-state'), 'disconnected');
+    assert.match(await page.locator('#ltBuySub').textContent(), /已缓存 8 位/);
+    assert.equal(await page.locator('#ltBuyBtn').isDisabled(), true);
+
+    // 启动中态（launching）
+    await page.evaluate(async () => {
+      const f = window.backupFixture;
+      f.lolTools.client_state = 'launching';
+      f.lolTools.client_connected = false;
+      f.lolTools.client_error = '大厅尚未就绪';
+      await refreshLolTools();
+    });
+    assert.equal(await page.locator('#lolToolsConnWarn').getAttribute('data-state'), 'launching');
+    assert.match(await page.locator('#lolToolsConnWarn').textContent(), /大厅尚未就绪/);
+
+    // 连通就绪态（ready）：自动同步 clientRunning=true，即使 game-active 未推送也可用
+    await page.evaluate(async () => {
+      const f = window.backupFixture;
+      f.lolTools.client_state = 'ready';
+      f.lolTools.client_connected = true;
+      f.lolTools.client_error = null;
+      f.lolTools.blue_essence = 5000;
+      f.lolTools.orange_essence = 123456;
+      await refreshLolTools();
+    });
+    assert.equal(await page.locator('#lolToolsConnWarn').isHidden(), true);
+    assert.equal(await page.locator('#ltBuyBtn').isEnabled(), true);
+    assert.match(await page.locator('#ltBuySub').textContent(), /未拥有 7 位/);
+
+    // 480x660 与 540x680 双视口零横向溢出 + 双层顶栏绝对不重叠校验
+    for (const vp of [{ width: 480, height: 660 }, { width: 540, height: 680 }]) {
+      await page.setViewportSize(vp);
+      const layout = await page.evaluate(() => {
+        const pageEl = document.querySelector('#page-lol-tools');
+        const topbar = document.querySelector('.lt-topbar');
+        const assetRect = document.querySelector('.lt-asset-row').getBoundingClientRect();
+        const actRect = document.querySelector('.lt-top-actions').getBoundingClientRect();
+        const btns = [...document.querySelectorAll('.lt-top-actions button')].map(b => b.getBoundingClientRect());
+        const noBtnOverlap = btns[0].right <= btns[1].left + 1 && btns[1].right <= btns[2].left + 1;
+        return {
+          pageNoOverflow: pageEl.scrollWidth <= pageEl.clientWidth,
+          topbarNoOverflow: topbar.scrollWidth <= topbar.clientWidth,
+          rowsSeparated: assetRect.bottom <= actRect.top + 1,
+          noBtnOverlap
+        };
+      });
+      assert.deepEqual(layout, { pageNoOverflow: true, topbarNoOverflow: true, rowsSeparated: true, noBtnOverlap: true },
+        `LOL tools layout must never overflow or overlap at ${vp.width}x${vp.height}`);
+    }
+    await page.setViewportSize({ width: 480, height: 660 });
+
+    // 优先队列提效：清理已拥有(1) + 置顶 + 上下移焦点恢复 + 预算沙盘与防攒钱策略
+    assert.equal(await page.locator('#ltCleanOwned').isVisible(), true);
+    assert.match(await page.locator('#ltCleanOwned').textContent(), /清理已拥有 \(1\)/);
+    await page.locator('#ltCleanOwned').click();
+    assert.equal(await page.locator('#ltCleanOwned').isHidden(), true);
+    assert.deepEqual(await page.evaluate(() => [...lolToolsState.priority]), [157, 103]);
+    // 亚索(4800)可买 + 阿狸(6300)买不起，开启“买不起优先即停”并将阿狸置顶 -> 预计可买降为 0 保护预算
+    const secondRow = page.locator('#ltPriorityList .lt-prio-item').nth(1);
+    await secondRow.locator('button[data-act="top"]').click();
+    assert.deepEqual(await page.evaluate(() => [...lolToolsState.priority]), [103, 157]);
+    // 下移阿狸并验证焦点保留在阿狸行按钮上
+    await page.locator('#ltPriorityList .lt-prio-item').first().locator('button[data-act="down"]').click();
+    assert.equal(await page.evaluate(() => document.activeElement?.closest('.lt-prio-item')?.dataset.id), '103');
+    // 再把阿狸置顶，打开防攒钱策略
+    await page.locator('#ltPriorityList .lt-prio-item[data-id="103"] button[data-act="top"]').click();
+    await page.locator('#ltStopUnaffordable').click();
+    assert.match(await page.locator('#ltBudgetSummary').textContent(), /停止扣费/);
+    await page.evaluate(() => flushLolToolsConfig());
+    const lastCfgCall = await page.evaluate(() => window.backupFixture.calls.filter(c => c.command === 'lol_tools_save_config').at(-1).args);
+    assert.equal(lastCfgCall.stopOnUnaffordablePriority, true);
+    // 关回防攒钱策略以便验证买英雄确认卡
+    await page.locator('#ltStopUnaffordable').click();
+    assert.match(await page.locator('#ltBudgetSummary').textContent(), /预计可买 1 位/);
+
+    // 内联确认卡：买英雄 / 转蓝 / 转橙（含默认跳过永恒星碑碎片实时重算）
+    await page.locator('#ltBuyBtn').click();
+    await page.locator('#ltConfirmCard').waitFor({ state: 'visible' });
+    assert.match(await page.locator('#ltConfirmBody').textContent(), /亚索/);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#ltConfirmCard').isHidden(), true);
+
+    await page.locator('#ltDisenchantBeBtn').click();
+    assert.match(await page.locator('#ltConfirmBody').textContent(), /英雄胶囊 2 个.*英雄碎片 4 个.*永久英雄 1 个/);
+    assert.match(await page.locator('#ltConfirmBody').textContent(), /1,890 BE/);
+
+    await page.locator('#ltDisenchantOeBtn').click();
+    assert.equal(await page.locator('#ltSkipStatstones').isChecked(), true);
+    assert.match(await page.locator('#ltConfirmBody').textContent(), /6 件.*1,850 OE/);
+    await page.locator('#ltSkipStatstones').uncheck();
+    assert.match(await page.locator('#ltConfirmBody').textContent(), /9 件.*2,450 OE/);
+    await page.locator('#ltSkipStatstones').check();
+    await page.locator('#ltConfirmProceed').click();
+    await page.waitForFunction(() => window.backupFixture.calls.some(c => c.command === 'lol_tools_disenchant_oe'));
+    assert.deepEqual(await page.evaluate(() => window.backupFixture.calls.filter(c => c.command === 'lol_tools_disenchant_oe').at(-1).args),
+      { skipStatstones: true });
+    // 关闭本次完成回执卡
+    await page.locator('#ltDismissResultBtn').click();
+    assert.equal(await page.locator('#ltProgressBox').isHidden(), true);
+
+    // 2 列选人抽屉：拼音/shortChampName 修复、动态价格档位（含多档位单行横滑不挤压）、角色定位、仅未拥有、Enter 快速入队、单向入队、isComposing 忽略 Esc
+    assert.equal(await page.evaluate(() => ltCharPinyin('蝙')), 'bian');
+    assert.equal(await page.evaluate(() => shortChampName({ name: 'Lee Sin' })), 'Lee Sin');
+    assert.equal(await page.evaluate(() => shortChampName({ name: '疾风剑豪 亚索' })), '亚索');
+    // 校验优先队列行 4 枚微按钮为清晰 12x12 内联矢量 SVG
+    assert.equal(await page.locator('#ltPriorityList .lt-prio-item').first().locator('.lt-mini-btns button svg').count(), 4);
+    await page.locator('#ltOpenPicker').click();
+    await page.locator('#ltPickerDrawer').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#ltChampCandidates').evaluate(n => n.scrollWidth <= n.clientWidth), true);
+    assert.equal(await page.locator('#ltChampCandidates').evaluate(n => getComputedStyle(n).gridTemplateColumns.split(' ').length), 2);
+    // 多价格档位时筛选条保持单行紧凑横滑（高 <= 26px）且不撑破抽屉
+    const filterRowMetrics = await page.evaluate(() => {
+      const drawer = document.querySelector('#ltPickerDrawer');
+      const row = drawer.querySelector('.lt-filter-row');
+      return { drawerNoOverflow: drawer.scrollWidth <= drawer.clientWidth, rowHeight: row.getBoundingClientRect().height };
+    });
+    assert.equal(filterRowMetrics.drawerNoOverflow, true);
+    assert.ok(filterRowMetrics.rowHeight <= 26, 'Price filter row must stay single-line without compressing candidate list');
+    // 动态价格芯片必须包含样本里的特殊价格 7800
+    assert.equal(await page.locator('#ltPriceChips button[data-price="7800"]').count(), 1);
+    // 默认仅未拥有：安妮(owned)不显示
+    assert.equal(await page.locator('#ltChampCandidates .lt-cand[data-id="1"]').count(), 0);
+    await page.locator('#ltOnlyUnowned').click();
+    assert.equal(await page.locator('#ltChampCandidates .lt-cand[data-id="1"]').count(), 1);
+    await page.locator('#ltOnlyUnowned').click();
+    // 角色定位筛选：射手只剩斯莫德(901)
+    await page.locator('#ltRoleChips button[data-role="marksman"]').click();
+    assert.equal(await page.locator('#ltChampCandidates .lt-cand').count(), 1);
+    await page.locator('#ltRoleChips button[data-role="all"]').click();
+    // 动态价格筛选：3150 只剩永恩(777)，搜索框按 Enter 快速入队
+    await page.locator('#ltPriceChips button[data-price="3150"]').click();
+    await page.locator('#ltChampSearch').focus();
+    await page.keyboard.press('Enter');
+    assert.equal(await page.evaluate(() => lolToolsState.priority.includes(777)), true);
+    // 单向入队：已入队卡片禁用，二次点击不移除
+    assert.equal(await page.locator('#ltChampCandidates .lt-cand[data-id="777"]').isDisabled(), true);
+    await page.locator('#ltPriceChips button[data-price="all"]').click();
+    // 输入法合成态 isComposing: true 按 Escape 绝不关闭抽屉
+    await page.evaluate(() => {
+      const ev = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      Object.defineProperty(ev, 'isComposing', { value: true });
+      document.dispatchEvent(ev);
+    });
+    assert.equal(await page.locator('#ltPickerDrawer').isVisible(), true);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#ltPickerDrawer').isHidden(), true);
+
+    // 拖拽 + window.blur 防残留；并发刷新保护 ltSaveDirty
+    const dragOk = await page.evaluate(() => {
+      const firstRow = document.querySelector('#ltPriorityList .lt-prio-item');
+      const r = firstRow.getBoundingClientRect();
+      firstRow.dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: r.left + 20, clientY: r.top + 10, bubbles: true }));
+      document.dispatchEvent(new PointerEvent('pointermove', { clientX: r.left + 20, clientY: r.top + 38, bubbles: true }));
+      const started = !!document.querySelector('.lt-drag-pill') && document.body.classList.contains('lt-prio-dragging');
+      window.dispatchEvent(new Event('blur'));
+      const cleaned = !document.querySelector('.lt-drag-pill') && !document.body.classList.contains('lt-prio-dragging');
+      return { started, cleaned };
+    });
+    assert.deepEqual(dragOk, { started: true, cleaned: true });
+
+    // 两步内联清空确认
+    const countBeforeClear = await page.evaluate(() => lolToolsState.priority.length);
+    await page.locator('#ltClearPriority').click();
+    assert.equal(await page.locator('#ltClearPriority').textContent(), '确认清空?');
+    assert.equal(await page.evaluate(() => lolToolsState.priority.length), countBeforeClear);
+    await page.locator('#ltClearPriority').click();
+    assert.equal(await page.evaluate(() => lolToolsState.priority.length), 0);
+    // 恢复优先队列并测试执行中双行战报、主页运行中指示、停止钮防回弹、双 toast 去重、结果回执卡、异常清理
+    await page.evaluate(() => { lolToolsState.priority = [157, 103]; renderLolPriorityList(); });
+    await page.evaluate(() => { window.backupFixture.holdLolTask = true; window.backupFixture.lolTaskFailed = true; });
+    await page.locator('#ltBuyBtn').click();
+    await page.locator('#ltConfirmProceed').click();
+    await page.waitForFunction(() => typeof window.backupFixture.releaseLolTask === 'function');
+    // 推送限流退避实时战报
+    await page.evaluate(() => {
+      const f = window.backupFixture;
+      f.emit('lol-tools-progress', {
+        task: 'buy_champions', run_id: f.activeLolRunId, running: true, finished: false,
+        done: 1, total: 2, succeeded: 1, failed: 0, skipped: 0,
+        phase: 'waiting_retry', stopping: false, current_item: '阿狸', remaining_essence: 200, retry_in_secs: 2,
+        message: '商店限流，2s 后重试阿狸'
+      });
+    });
+    assert.equal(await page.locator('#ltProgressPhase').textContent(), '限流退避');
+    assert.match(await page.locator('#ltProgressCur').textContent(), /阿狸.*2s/);
+    // 运行中策略与队列锁定
+    assert.equal(await page.locator('#ltOpenPicker').isDisabled(), true);
+    assert.equal(await page.locator('#ltFillCheapest').getAttribute('aria-disabled'), 'true');
+    // 切回 LOL 主页验证 #openLolTools 运行中徽标
+    await page.locator('#closeLolTools').click();
+    await page.waitForFunction(() => document.querySelector('#page-lol').classList.contains('show'));
+    assert.equal(await page.locator('#openLolTools').evaluate(n => n.classList.contains('is-running')), true);
+    assert.equal(await page.locator('#openLolToolsLabel').textContent(), '运行中');
+    await page.locator('#openLolTools').click();
+    await page.waitForFunction(() => document.querySelector('#page-lol-tools').classList.contains('show'));
+    // 点击停止，后续进度事件绝不解锁停止钮
+    await page.locator('#ltStopBtn').click();
+    assert.equal(await page.locator('#ltStopBtn').isDisabled(), true);
+    await page.evaluate(() => {
+      const f = window.backupFixture;
+      f.emit('lol-tools-progress', {
+        task: 'buy_champions', run_id: f.activeLolRunId, running: true, finished: false,
+        done: 1, total: 2, succeeded: 1, failed: 0, skipped: 0,
+        phase: 'buying', stopping: false, current_item: '阿狸', message: '继续购买中'
+      });
+    });
+    assert.equal(await page.locator('#ltStopBtn').isDisabled(), true, 'Stopping button must stay locked across subsequent progress events');
+    assert.equal(await page.locator('#ltStopBtn').textContent(), '正在停止…');
+    // 结束任务：校验按 run_id 去重只弹 1 次 toast、1 次刷新，且结果回执卡含可展开失败明细与手动关闭
+    const dedupCheck = await page.evaluate(async () => {
+      const f = window.backupFixture;
+      const snapBefore = f.calls.filter(c => c.command === 'lol_tools_snapshot').length;
+      let finishToasts = 0;
+      const origToast = toast;
+      toast = (m, ...rest) => { if(String(m).includes('完成 1 项')) finishToasts++; return origToast(m, ...rest); };
+      f.holdLolTask = false;
+      f.releaseLolTask();
+      delete f.releaseLolTask;
+      await new Promise(r => setTimeout(r, 80));
+      toast = origToast;
+      const snapAfter = f.calls.filter(c => c.command === 'lol_tools_snapshot').length;
+      return { finishToasts, snapDelta: snapAfter - snapBefore };
+    });
+    assert.deepEqual(dedupCheck, { finishToasts: 1, snapDelta: 1 }, 'Finished event + IPC return with same run_id must deduplicate toast & refresh');
+    assert.equal(await page.locator('#ltProgressFailures').isVisible(), true);
+    assert.match(await page.locator('#ltFailureList').textContent(), /阿狸：商店暂时繁忙/);
+    await page.locator('#ltDismissResultBtn').click();
+    assert.equal(await page.locator('#ltProgressBox').isHidden(), true);
+    // 任务异常：不再卡死 10% 进度条，转为可关闭错误回执卡
+    await page.evaluate(() => { window.backupFixture.lolTaskFailed = false; window.backupFixture.failLolTask = true; });
+    await page.locator('#ltBuyBtn').click();
+    await page.locator('#ltConfirmProceed').click();
+    await page.waitForFunction(() => document.querySelector('#ltProgressBox').dataset.status === 'error');
+    assert.equal(await page.locator('#ltStopBtn').isHidden(), true);
+    assert.equal(await page.locator('#ltDismissResultBtn').isVisible(), true);
+    assert.equal(await page.locator('#ltProgressFill').evaluate(n => n.style.width), '0%');
+    await page.locator('#ltDismissResultBtn').click();
+    await page.evaluate(() => { window.backupFixture.failLolTask = false; });
+    console.log('PASS LOL tools full flow: dual-viewport layout, 3-state conn, budget sandbox, statstone guard, 2-col dynamic picker, dedup, stop lock, receipt card & error cleanup');
+
+    // 4. 路径模态 #pathMask 无障碍、去 1.4s 延迟与并发保护
+    await page.locator('#closeLolTools').click();
+    await page.waitForFunction(() => document.querySelector('#page-lol').classList.contains('show'));
+    await page.locator('#page-lol .pathbar .mini-link').click();
+    await page.locator('#pathMask').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#closePath').evaluate(n => n.tagName), 'BUTTON');
+    await page.locator('#mLolPath').fill('D:\\invalid_lol_dir');
+    await page.evaluate(() => { window.backupFixture.holdSetPaths = true; });
+    const tPathStart = Date.now();
+    await page.locator('#reDetectPath').click();
+    await page.waitForFunction(() => typeof window.backupFixture.releaseSetPaths === 'function');
+    assert.equal(await page.locator('#savePath').isDisabled(), true, 'Concurrent save must be blocked during path validation');
+    assert.equal(await page.locator('#mLolPath').isDisabled(), true);
+    await page.evaluate(() => { const f = window.backupFixture; f.holdSetPaths = false; f.releaseSetPaths(); delete f.releaseSetPaths; });
+    await page.waitForFunction(() => !pathBusy);
+    assert.ok(Date.now() - tPathStart < 1000, 'Artificial 1.4s path validation delay must be removed');
+    assert.equal(await page.locator('#mLolPath').evaluate(n => n.classList.contains('err')), true);
+    // Tab 焦点陷阱 + Escape 关闭
+    await page.locator('#savePath').focus();
+    await page.keyboard.press('Tab');
+    assert.equal(await page.locator('#closePath').evaluate(n => n === document.activeElement), true);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#pathMask').isVisible(), false);
+    console.log('PASS path modal accessibility, Tab trap, Escape close, instant validation and concurrency lock');
+
+    // 5. 设置页：启动最小化真实开关 #tgStartMinimized、失败回滚 UI 与 4 款强调色切换
+    await page.locator('#nav-settings').click();
+    await page.waitForFunction(() => document.querySelector('#page-settings').classList.contains('show'));
+    assert.equal(await page.locator('#tgStartMinimized').count(), 1);
+    await page.locator('#tgStartMinimized').click();
+    await page.evaluate(() => flushSettings());
+    assert.equal(await page.evaluate(() => window.backupFixture.settings.start_minimized), true);
+    // 失败回滚 UI
+    await page.evaluate(() => { window.backupFixture.failSettings = true; });
+    await page.locator('#tgAutostart').click();
+    await page.evaluate(() => flushSettings());
+    assert.equal(await page.locator('#tgAutostart').evaluate(n => n.classList.contains('on')), false, 'Failed set_settings must roll back toggle UI');
+    await page.evaluate(() => { window.backupFixture.failSettings = false; });
+    // 强调色切换
+    await page.locator('#swatches .sw[data-c="#38A8B8"]').click();
+    assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--acc').trim().toLowerCase()), '#38a8b8');
+    console.log('PASS settings: start_minimized toggle, failure rollback and accent swatches');
+
+    // 6. 日志页：仅看失败筛选 + 关键词搜索 + 点击复制失败详情
+    await page.evaluate(() => {
+      const f = window.backupFixture;
+      f.logs = [
+        { kind: 'lol', ts_ms: Date.now(), title: '自动买英雄失败', detail: 'HTTP 429 商店限流', ok: false },
+        { kind: 'steam', ts_ms: Date.now() - 1000, title: '配置覆盖成功', detail: '已写入 3 个文件', ok: true }
+      ];
+      state.logsDirty = true;
+    });
+    await page.locator('#nav-logs').click();
+    await page.waitForFunction(() => document.querySelectorAll('#list .entry').length === 2);
+    await page.locator('#logOnlyFail').click();
+    assert.equal(await page.locator('#list .entry').count(), 1);
+    await page.locator('#logSearch').fill('429');
+    assert.equal(await page.locator('#list .entry').count(), 1);
+    await page.locator('#list .entry .e-desc').click();
+    await page.waitForFunction(() => window.backupFixture.copied.includes('HTTP 429 商店限流'));
+    await page.locator('#logSearchClear').click();
+    await page.locator('#logOnlyFail').click();
+    await page.evaluate(() => { window.backupFixture.logs = []; state.logsDirty = true; });
+    console.log('PASS logs page: only-fail filter, keyword search and click-to-copy error detail');
+
+    // 7. Ticker resize 不复活 .fade、不破坏 sticky
+    await page.evaluate(() => {
+      toast('已渐隐旧消息', 'ok', false);
+      document.querySelector('#ticker').classList.add('fade');
+      window.dispatchEvent(new Event('resize'));
+    });
+    assert.equal(await page.locator('#ticker').evaluate(n => n.classList.contains('fade')), true, 'Resize must not resurrect faded toast');
+    await page.evaluate(() => {
+      toast('进行中的常驻消息', null, true);
+      window.dispatchEvent(new Event('resize'));
+    });
+    assert.equal(await page.evaluate(() => toastTimer), null, 'Resize must preserve sticky toast without scheduling fade');
+    console.log('PASS ticker resize preserves fade and sticky states');
+
+    // 8. Steam 覆盖进度环 --p 阶段推进 + coverBadgeFail 定时器防竞态 + 5 模态全禁用 Tab 不报错
+    await page.locator('#nav-steam').click();
+    await page.waitForFunction(() => document.querySelector('#page-steam').classList.contains('show'));
+    await page.evaluate(async () => {
+      const f = window.backupFixture;
+      f.status = { ...f.status, steam_running: true, current_steam_id64: '76561198000000001' };
+      await refreshStatus();
+    });
+    await page.evaluate(() => coverBadgeFail());
+    await page.locator('#coverBtn').click();
+    await page.waitForFunction(() => typeof window.backupFixture.releaseCover === 'function');
+    await page.evaluate(() => {
+      const f = window.backupFixture;
+      f.emit('steam-operation', { generation: ++f.generation, phase: 'stopping', message: '停止 Steam', sid64: f.status.current_steam_id64 });
+    });
+    assert.equal(await page.locator('#coverBtn').evaluate(el => el.style.getPropertyValue('--p')), '25');
+    await page.evaluate(() => {
+      const f = window.backupFixture;
+      f.emit('steam-operation', { generation: ++f.generation, phase: 'starting', message: '重启 Steam', sid64: f.status.current_steam_id64 });
+    });
+    assert.equal(await page.locator('#coverBtn').evaluate(el => el.style.getPropertyValue('--p')), '90');
+    await page.evaluate(() => window.backupFixture.releaseCover());
+    await page.waitForFunction(() => document.querySelector('#coverBadge').textContent === '完成');
+    assert.equal(await page.locator('#coverBtn').evaluate(el => el.style.getPropertyValue('--p')), '100');
+
+    // 备份弹窗全按钮禁用时按 Tab 不抛 TypeError
+    await page.locator('#openBackup').click();
+    await page.evaluate(() => {
+      document.querySelectorAll('#backupMask button, #backupMask input').forEach(n => { n.dataset.prevDis = n.disabled ? '1' : ''; n.disabled = true; });
+    });
+    await page.keyboard.press('Tab');
+    await page.evaluate(() => {
+      document.querySelectorAll('#backupMask button, #backupMask input').forEach(n => { n.disabled = n.dataset.prevDis === '1'; delete n.dataset.prevDis; });
+    });
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#backupMask').isVisible(), false);
+    console.log('PASS Steam cover progress ring phases, fail timer safety and all-disabled modal Tab trap');
+
+    // 9. 关于页长文案下顶部 .hero 不被向上裁切
+    await page.locator('#nav-about').click();
+    await page.waitForFunction(() => document.querySelector('#page-about').classList.contains('show'));
+    await page.evaluate(() => {
+      document.querySelector('#updateStatus').textContent = '已保存至 D:\\Very\\Long\\Nested\\Path\\GameReady\\Data\\updates\\GameReady-0.1.99-windows-x64.exe。'.repeat(5);
+      document.querySelector('#page-about').scrollTop = 0;
+    });
+    const aboutHeroVisible = await page.evaluate(() => {
+      const p = document.querySelector('#page-about').getBoundingClientRect();
+      const h = document.querySelector('#page-about .hero').getBoundingClientRect();
+      return h.top >= p.top - 1;
+    });
+    assert.equal(aboutHeroVisible, true, 'About page hero must never clip above the top edge');
+    console.log('PASS about page hero never clips above top edge on overflow');
+
     await page.evaluate(()=>{
       const ids=[...document.querySelector('.rail').children].map(node=>node.id).filter(Boolean);
       localStorage.setItem('gr_nav_order',JSON.stringify(['nav-logs',...ids.filter(id=>id!=='nav-logs')]));

@@ -182,7 +182,7 @@ fn publish(doc: &Document) {
     backup::wake_shared_settings(); crate::lol_accounts::wake_shared_settings();
 }
 pub(crate) fn resolved(game: Game) -> Result<Resolved> {
-    let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = crate::lock_unpoison(&LOCK, "backup_settings::LOCK");
     let doc = load_at(&path())?;
     resolve_document(&doc, game)
 }
@@ -196,9 +196,13 @@ fn resolve_document(doc: &Document, game: Game) -> Result<Resolved> {
     Ok(Resolved { verified: doc.verified_targets.get(game.key()) == Some(&digest), config: cfg, digest, generation: doc.generation, suspended: doc.migration_warning.is_some() })
 }
 #[tauri::command]
-pub fn shared_backup_get() -> Result<Snapshot> {
-    let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    Ok(load_at(&path())?.snapshot())
+pub async fn shared_backup_get() -> Result<Snapshot> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let _guard = crate::lock_unpoison(&LOCK, "backup_settings::LOCK");
+        Ok(load_at(&path())?.snapshot())
+    })
+    .await
+    .map_err(|_| local("读取公共备份配置任务异常结束"))?
 }
 fn destination_mut(settings: &mut Settings, game: Game) -> &mut Destination {
     match game { Game::Steam => &mut settings.games.steam, Game::Lol => &mut settings.games.lol }
@@ -271,21 +275,36 @@ fn apply_saved_settings(doc: &mut Document, mut settings: Settings, scope: Scope
 fn save_update(update: Update) -> Result<Snapshot> {
     let _transfer = backup::TRANSFER_LOCK.try_lock().map_err(|_| error("backup_busy", "账号备份正在传输或测试，请完成后再修改配置", false))?;
     let document = {
-        let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::lock_unpoison(&LOCK, "backup_settings::LOCK");
         let mut doc = load_at(&path())?;
         let (settings, scope) = scoped_settings(&doc, update)?;
-        let tested = TESTED.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let tested = crate::lock_unpoison(&TESTED, "backup_settings::TESTED").clone();
         apply_saved_settings(&mut doc, settings, scope, tested.as_ref())?;
-        write(&path(), &doc)?; *TESTED.lock().unwrap_or_else(|p| p.into_inner()) = None; doc
+        write(&path(), &doc)?; *crate::lock_unpoison(&TESTED, "backup_settings::TESTED") = None; doc
     };
     publish(&document); Ok(document.snapshot())
 }
+pub(crate) fn save_shared_settings(settings: Settings) -> Result<Snapshot> {
+    save_update(Update::All(settings))
+}
 #[tauri::command]
-pub fn shared_backup_save(settings: Settings) -> Result<Snapshot> { save_update(Update::All(settings)) }
+pub async fn shared_backup_save(settings: Settings) -> Result<Snapshot> {
+    tauri::async_runtime::spawn_blocking(move || save_update(Update::All(settings)))
+        .await
+        .map_err(|_| local("保存公共备份配置任务异常结束"))?
+}
 #[tauri::command]
-pub fn backup_connection_save(connection: Connection) -> Result<Snapshot> { save_update(Update::Connection(connection)) }
+pub async fn backup_connection_save(connection: Connection) -> Result<Snapshot> {
+    tauri::async_runtime::spawn_blocking(move || save_update(Update::Connection(connection)))
+        .await
+        .map_err(|_| local("保存公共连接配置任务异常结束"))?
+}
 #[tauri::command]
-pub fn backup_destination_save(game: Game, destination: Destination) -> Result<Snapshot> { save_update(Update::Destination(game, destination)) }
+pub async fn backup_destination_save(game: Game, destination: Destination) -> Result<Snapshot> {
+    tauri::async_runtime::spawn_blocking(move || save_update(Update::Destination(game, destination)))
+        .await
+        .map_err(|_| local("保存游戏备份路径任务异常结束"))?
+}
 
 fn test_targets(settings: &Settings, scope: Scope) -> Result<Vec<Game>> {
     backup::validate_config(&connection_config(settings))?;
@@ -359,19 +378,25 @@ pub async fn backup_connection_test(connection: Connection) -> Result<TestReport
 pub async fn backup_destination_test(game: Game, destination: Destination) -> Result<TestReport> { test_update(Update::Destination(game, destination)).await }
 
 pub(crate) fn pin(game: Game, expected: &Config, fingerprint: &str) -> Result<()> {
-    let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let mut doc = load_at(&path())?;
-    if doc.migration_warning.is_some() || !same_target(&config(&doc.settings, game), expected) { return Err(error("config_changed", "公共备份目标已改变，已停止上传", false)); }
-    if !doc.settings.connection.fingerprint.is_empty() && doc.settings.connection.fingerprint != fingerprint {
-        return Err(error("host_key_changed", "SFTP 主机密钥已改变，已停止上传", false));
-    }
-    if doc.settings.connection.fingerprint.is_empty() {
-        doc.settings.connection.fingerprint = fingerprint.into(); doc.state_version = doc.state_version.saturating_add(1); write(&path(), &doc)?;
-    }
+    let updated = {
+        let _guard = crate::lock_unpoison(&LOCK, "backup_settings::LOCK");
+        let mut doc = load_at(&path())?;
+        if doc.migration_warning.is_some() || !same_target(&config(&doc.settings, game), expected) { return Err(error("config_changed", "公共备份目标已改变，已停止上传", false)); }
+        if !doc.settings.connection.fingerprint.is_empty() && doc.settings.connection.fingerprint != fingerprint {
+            return Err(error("host_key_changed", "SFTP 主机密钥已改变，已停止上传", false));
+        }
+        if doc.settings.connection.fingerprint.is_empty() {
+            doc.settings.connection.fingerprint = fingerprint.into(); doc.state_version = doc.state_version.saturating_add(1); write(&path(), &doc)?;
+            Some(doc)
+        } else {
+            None
+        }
+    };
+    if let Some(doc) = updated { publish(&doc); }
     Ok(())
 }
 pub(crate) fn verification(game: Game, expected: &Config, generation: u64, verified: bool) -> Result<()> {
-    let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = crate::lock_unpoison(&LOCK, "backup_settings::LOCK");
     let mut doc = load_at(&path())?;
     if doc.generation != generation || !same_target(&config(&doc.settings, game), expected) { return Err(error("config_changed", "公共备份配置已改变，请重新同步", false)); }
     if verified { doc.verified_targets.insert(game.key().into(), target_digest(expected)); }
@@ -379,7 +404,7 @@ pub(crate) fn verification(game: Game, expected: &Config, generation: u64, verif
     doc.state_version = doc.state_version.saturating_add(1); write(&path(), &doc)
 }
 pub(crate) fn legacy_settings(game: Game, config: &Config) -> Result<Settings> {
-    let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = crate::lock_unpoison(&LOCK, "backup_settings::LOCK");
     let mut doc = load_at(&path())?;
     if !same_login(&doc.settings.connection, &connection(config)) {
         return Err(error("config_error", "SFTP 连接为公共设置，请到设置中的账号备份修改", false));

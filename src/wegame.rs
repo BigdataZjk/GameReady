@@ -9,11 +9,11 @@ use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use sysinfo::System;
-use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmGetOpenStatus, ImmReleaseContext};
+use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 type Result<T> = std::result::Result<T, String>;
@@ -42,20 +42,27 @@ impl CursorRestore {
         if self.cancelled.get() { Err("检测到鼠标移动，已停止填入，请检查内容后重试".into()) } else { Ok(()) }
     }
     fn moved_to(&self, expected: POINT) -> Result<()> {
-        let mut actual = POINT::default();
-        unsafe { GetCursorPos(&mut actual) }.map_err(|_| LOST_TARGET.to_string())?;
-        if (actual.x - expected.x).abs() > 3 || (actual.y - expected.y).abs() > 3 {
-            self.cancelled.set(true);
-            return Err("鼠标位置已变化，已停止填入".into());
+        // SendInput 为异步入队，高负载下做最多 50ms 短轮询确认光标到位，避免 0ms 误判。
+        let deadline = Instant::now() + Duration::from_millis(50);
+        loop {
+            let mut actual = POINT::default();
+            unsafe { GetCursorPos(&mut actual) }.map_err(|_| LOST_TARGET.to_string())?;
+            if (actual.x - expected.x).abs() <= 3 && (actual.y - expected.y).abs() <= 3 {
+                self.last.set(Some(actual));
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                self.cancelled.set(true);
+                return Err("鼠标位置已变化，已停止填入".into());
+            }
+            sleep(Duration::from_millis(5));
         }
-        self.last.set(Some(actual));
-        Ok(())
     }
     fn restore(&self) -> Result<()> {
         if self.last.get().is_none() || self.cancelled.get() { return Ok(()); }
         if self.check().is_err() { return Ok(()); }
-        unsafe { SetCursorPos(self.original.x, self.original.y) }.map_err(|_| "填入已结束，但无法恢复鼠标位置".to_string())?;
         self.last.set(None);
+        unsafe { SetCursorPos(self.original.x, self.original.y) }.map_err(|_| "填入已结束，但无法恢复鼠标位置".to_string())?;
         Ok(())
     }
 }
@@ -502,12 +509,35 @@ fn prepare(value: &str, layout: HKL) -> Result<HidPlan> {
     Ok(HidPlan { layout, caps, keys, clear: [HidKey { modifiers: 1, usage: a }, HidKey { modifiers: 0, usage: back }] })
 }
 
+fn interpret_ime_status(sent: bool, open: usize) -> Result<()> {
+    if !sent {
+        return Err("无法检测 WeGame 输入法状态，请切到英文后重新填入".into());
+    }
+    if open != 0 {
+        Err("目标输入法处于组合输入模式，请切到英文后重新填入".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn ime_closed(hwnd: HWND) -> Result<()> {
-    let context = unsafe { ImmGetContext(hwnd) };
-    if context.0.is_null() { return Ok(()); }
-    let open = unsafe { ImmGetOpenStatus(context).as_bool() };
-    unsafe { let _ = ImmReleaseContext(hwnd, context); }
-    if open { Err("目标输入法处于组合输入模式，请切到英文后重新填入".into()) } else { Ok(()) }
+    // 跨进程窗口必须经默认 IME 窗口发送 WM_IME_CONTROL 查询开关态；ImmGetContext 仅对本进程有效。
+    const IMC_GETOPENSTATUS: usize = 0x0005;
+    let ime_hwnd = unsafe { ImmGetDefaultIMEWnd(hwnd) };
+    if ime_hwnd.is_invalid() { return Ok(()); }
+    let mut open: usize = 0;
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            ime_hwnd,
+            WM_IME_CONTROL,
+            WPARAM(IMC_GETOPENSTATUS),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            200,
+            Some(&mut open),
+        )
+    };
+    interpret_ime_status(sent.0 != 0, open)
 }
 
 trait Sink { fn state(&mut self, modifiers: u8, key: u8) -> Result<()>; }
@@ -546,7 +576,7 @@ fn valid_account(account: &str) -> bool { (5..=12).contains(&account.len()) && a
 
 /// Blocking worker only. The user must check the client and initiate login.
 pub fn fill_credentials(account: &str, password: &str) -> Result<FillOutcome> {
-    let _lock = FILL_LOCK.try_lock().map_err(|_| "正在填入 WeGame，请稍候".to_string())?;
+    let _lock = crate::try_lock_unpoison(&FILL_LOCK, "wegame::FILL_LOCK", "正在填入 WeGame，请稍候")?;
     let _component_lock = crate::wegame_component::lock_operation()?;
     if !valid_account(account) { return Err("当前已适配 WeGame 的 QQ 数字账号登录页，需要 5–12 位数字账号；未修改输入框".into()); }
     if !valid_text(password) { return Err("自动填入支持 128 个以内的可打印英文、数字和符号密码，未修改输入框".into()); }
@@ -569,7 +599,9 @@ pub fn fill_credentials(account: &str, password: &str) -> Result<FillOutcome> {
         fill_field(&mut device, &target, Field::Account, &account_plan, &budget, &cursor)?;
         fill_field(&mut device, &target, Field::Password, &password_plan, &budget, &cursor)?;
         device.release()?;
-        cursor.restore()?;
+        if let Err(err) = cursor.restore() {
+            crate::log("acct", "WeGame 填入后恢复鼠标位置失败", &err, false);
+        }
         Ok(FillOutcome::InputSent)
     })
 }
@@ -690,5 +722,11 @@ mod tests {
             assert_eq!(plan.clear, [HidKey { modifiers: 1, usage: 4 }, HidKey { modifiers: 0, usage: 0x2a }]);
         }
         for text in ["", "test\r", "test\n", "test\t", "测试"] { assert!(prepare(text, layout).is_err()); }
+    }
+    #[test]
+    fn cross_process_ime_status_rejects_open_or_unreachable_ime() {
+        assert!(interpret_ime_status(true, 0).is_ok());
+        assert!(interpret_ime_status(true, 1).is_err());
+        assert!(interpret_ime_status(false, 0).is_err());
     }
 }

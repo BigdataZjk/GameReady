@@ -3,10 +3,11 @@
 use std::cmp::Ordering;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::{blocking::Client, redirect::Policy, Url};
 use serde::{Deserialize, Serialize};
@@ -166,10 +167,59 @@ fn trusted_download_url(url: &Url) -> bool {
     }
 }
 
+fn classify_http_status(action: &str, status: u16) -> String {
+    match status {
+        403 | 429 => format!("{action}暂时受限（HTTP {status}），请稍后重试"),
+        404 => format!("{action}失败：未找到对应发布文件（HTTP 404）"),
+        500..=599 => format!("{action}失败：GitHub 服务器暂时异常（HTTP {status}），请稍后重试"),
+        _ => format!("{action}失败：服务器返回异常状态（HTTP {status}）"),
+    }
+}
+
+fn classify_reqwest_error(action: &str, err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        format!("{action}超时，请检查网络连接后重试")
+    } else if err.is_connect() {
+        format!("{action}失败：无法连接到 GitHub 服务器，请检查网络或代理设置")
+    } else if err.is_redirect() {
+        format!("{action}失败：下载链接重定向异常或指向不受信任的地址")
+    } else if let Some(status) = err.status() {
+        classify_http_status(action, status.as_u16())
+    } else if err.is_body() || err.is_decode() {
+        format!("{action}失败：网络连接中断或响应数据不完整，请重试")
+    } else {
+        format!("{action}失败：网络异常，请检查网络后重试")
+    }
+}
+
+fn classify_io_error(action: &str, err: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::TimedOut => format!("{action}超时，请检查网络连接后重试"),
+        ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::UnexpectedEof
+        | ErrorKind::BrokenPipe => format!("{action}中断，请检查网络连接后重试"),
+        ErrorKind::PermissionDenied => format!("{action}失败：目录或文件无写入权限"),
+        _ => format!("{action}失败：网络或磁盘读写异常，请重试"),
+    }
+}
+
+fn format_download_progress(done: u64, total: u64) -> String {
+    let pct = if total > 0 {
+        done.saturating_mul(100).saturating_div(total).min(100)
+    } else {
+        0
+    };
+    let done_mb = done as f64 / (1024.0 * 1024.0);
+    let total_mb = total as f64 / (1024.0 * 1024.0);
+    format!("正在下载更新 {pct}% ({done_mb:.1} / {total_mb:.1} MB)")
+}
+
 fn api_client() -> Result<Client, String> {
     Client::builder().user_agent(format!("GameReady/{CURRENT_VERSION}"))
         .connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30))
-        .redirect(Policy::none()).build().map_err(|error| format!("创建更新连接失败：{error}"))
+        .redirect(Policy::none()).build().map_err(|error| classify_reqwest_error("初始化更新连接", &error))
 }
 
 fn download_client() -> Result<Client, String> {
@@ -179,13 +229,13 @@ fn download_client() -> Result<Client, String> {
             if attempt.previous().len() >= 5 { attempt.error("更新下载重定向次数过多") }
             else if trusted_download_url(attempt.url()) { attempt.follow() }
             else { attempt.error("更新下载被重定向到非 GitHub 地址") }
-        })).build().map_err(|error| format!("创建下载连接失败：{error}"))
+        })).build().map_err(|error| classify_reqwest_error("初始化下载连接", &error))
 }
 
 fn read_bounded(mut source: impl Read, limit: u64) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     source.by_ref().take(limit + 1).read_to_end(&mut bytes)
-        .map_err(|error| format!("读取更新信息失败：{error}"))?;
+        .map_err(|error| classify_io_error("读取更新信息", &error))?;
     if bytes.len() as u64 > limit { return Err("更新信息超过允许大小".into()); }
     Ok(bytes)
 }
@@ -194,13 +244,16 @@ fn fetch_release() -> Result<Release, String> {
     let response = api_client()?.get(RELEASE_API)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28").send()
-        .map_err(|error| format!("连接 GitHub 检查更新失败：{error}"))?;
-    if response.status().as_u16() == 403 || response.status().as_u16() == 429 {
+        .map_err(|error| classify_reqwest_error("检查更新", &error))?;
+    let status = response.status().as_u16();
+    if status == 403 || status == 429 {
         return Err("GitHub 更新检查暂时受限，稍后会自动重试".into());
     }
-    let response = response.error_for_status().map_err(|error| format!("读取 GitHub 最新版本失败：{error}"))?;
+    if !response.status().is_success() {
+        return Err(classify_http_status("检查更新", status));
+    }
     let bytes = read_bounded(response, MAX_API_BYTES)?;
-    serde_json::from_slice(&bytes).map_err(|error| format!("GitHub 更新信息格式无效：{error}"))
+    serde_json::from_slice(&bytes).map_err(|_| "GitHub 更新信息格式无效，请稍后重试".to_string())
 }
 
 fn digest_sha256(value: Option<&str>) -> Result<Option<String>, String> {
@@ -271,21 +324,61 @@ impl Drop for Operation {
     fn drop(&mut self) { BUSY.store(false, AtomicOrdering::Release); }
 }
 
+fn find_verified_cached_exe(root: &Path, candidate: &Candidate) -> Option<PathBuf> {
+    let prefix = format!("v{}-", candidate.version);
+    let entries = fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() { continue; }
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(&prefix) { continue; }
+        let exe = dir.join(&candidate.asset.name);
+        if exe.is_file() && verify_existing(&exe, candidate) {
+            return Some(exe);
+        }
+    }
+    None
+}
+
+fn cleanup_old_updates(root: &Path, keep_dir: Option<&Path>) {
+    let Ok(entries) = fs::read_dir(root) else { return; };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() { continue; }
+        if keep_dir.is_some_and(|keep| keep == dir) { continue; }
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if text.starts_with('v') && text.contains('-') {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 fn refresh(app: &AppHandle) -> Result<Snapshot, String> {
     mutate(app, |state| {
         state.snapshot.status = "checking".into(); state.snapshot.message = "正在检查更新…".into();
     });
     let (version, candidate) = inspect_release(fetch_release()?, CURRENT_VERSION)?;
+    let updates_root = crate::data_dir().join("updates");
+    let reused_path = candidate.as_ref().and_then(|c| find_verified_cached_exe(&updates_root, c));
+    if candidate.is_none() {
+        cleanup_old_updates(&updates_root, None);
+    }
     Ok(mutate(app, |state| {
         let changed_version = state.snapshot.latest_version.as_deref() != Some(&version);
         if changed_version { state.snapshot.downloaded_path = None; }
+        if state.snapshot.downloaded_path.is_none() {
+            if let Some(path) = &reused_path {
+                state.snapshot.downloaded_path = Some(path.display().to_string());
+            }
+        }
         state.snapshot.latest_version = Some(version);
         state.snapshot.available = candidate.is_some();
         state.candidate = candidate;
         if state.snapshot.available {
             state.snapshot.status = if state.snapshot.downloaded_path.is_some() { "downloaded" } else { "available" }.into();
             state.snapshot.message = if state.snapshot.downloaded_path.is_some() {
-                "新版 EXE 已下载，点击可打开所在文件夹".into()
+                "新版 EXE 已下载并校验，点击可打开所在文件夹".into()
             } else { "发现新版本，点击下载更新".into() };
         } else {
             state.snapshot.status = "idle".into(); state.snapshot.message = "当前已是最新版本".into();
@@ -313,25 +406,44 @@ fn verify_pe(file: &mut File, size: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_verified(mut source: impl Read, file: &mut File, candidate: &Candidate) -> Result<(), String> {
+fn copy_verified_with_progress(
+    mut source: impl Read,
+    file: &mut File,
+    candidate: &Candidate,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<(), String> {
     let mut total = 0u64;
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
+    let expected = candidate.asset.size;
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_pct: u64 = u64::MAX;
     loop {
-        let count = source.read(&mut buffer).map_err(|error| format!("下载更新失败：{error}"))?;
+        let count = source.read(&mut buffer).map_err(|error| classify_io_error("下载更新", &error))?;
         if count == 0 { break; }
         total = total.checked_add(count as u64).ok_or("更新文件大小异常")?;
-        if total > candidate.asset.size || total > MAX_EXE_BYTES { return Err("下载文件超出发布大小，已停止下载".into()); }
-        file.write_all(&buffer[..count]).map_err(|error| format!("保存更新文件失败：{error}"))?;
+        if total > expected || total > MAX_EXE_BYTES { return Err("下载文件超出发布大小，已停止下载".into()); }
+        file.write_all(&buffer[..count]).map_err(|error| classify_io_error("保存更新文件", &error))?;
         hash.update(&buffer[..count]);
+        let pct = if expected > 0 { total.saturating_mul(100) / expected } else { 0 };
+        if last_emit.elapsed() >= Duration::from_millis(150) || pct >= last_pct.saturating_add(2) || total == expected {
+            last_emit = Instant::now();
+            last_pct = pct;
+            on_progress(total, expected);
+        }
     }
-    if total != candidate.asset.size { return Err("更新下载不完整，文件大小与 GitHub 发布不一致".into()); }
+    if total != expected { return Err("更新下载不完整，文件大小与 GitHub 发布不一致".into()); }
     let actual_digest = format!("{:x}", hash.finalize());
     if candidate.sha256.as_ref().is_some_and(|expected| expected != &actual_digest) {
         return Err("更新文件 SHA256 校验失败，已丢弃下载".into());
     }
-    file.flush().and_then(|_| file.sync_all()).map_err(|error| format!("写入更新文件失败：{error}"))?;
+    file.flush().and_then(|_| file.sync_all()).map_err(|error| classify_io_error("写入更新文件", &error))?;
     verify_pe(file, total)
+}
+
+#[cfg(test)]
+fn copy_verified(source: impl Read, file: &mut File, candidate: &Candidate) -> Result<(), String> {
+    copy_verified_with_progress(source, file, candidate, |_, _| {})
 }
 
 fn verify_existing(path: &Path, candidate: &Candidate) -> bool {
@@ -350,28 +462,44 @@ fn verify_existing(path: &Path, candidate: &Candidate) -> bool {
     verify_pe(&mut file, candidate.asset.size).is_ok()
 }
 
-fn fetch_exe(root: &Path, candidate: &Candidate) -> Result<PathBuf, String> {
+fn fetch_exe_with_progress(
+    root: &Path,
+    candidate: &Candidate,
+    on_progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
     let response = download_client()?.get(&candidate.asset.browser_download_url).send()
-        .map_err(|error| format!("连接 GitHub 下载更新失败：{error}"))?
-        .error_for_status().map_err(|error| format!("GitHub 更新下载失败：{error}"))?;
+        .map_err(|error| classify_reqwest_error("下载更新", &error))?;
+    if !response.status().is_success() {
+        return Err(classify_http_status("下载更新", response.status().as_u16()));
+    }
     if !trusted_download_url(response.url()) { return Err("更新下载来源校验失败".into()); }
     if response.content_length().is_some_and(|length| length != candidate.asset.size) {
         return Err("下载响应大小与 GitHub 发布不一致".into());
     }
-    save_download(root, candidate, response)
+    save_download_with_progress(root, candidate, response, on_progress)
 }
 
-fn save_download(root: &Path, candidate: &Candidate, source: impl Read) -> Result<PathBuf, String> {
+#[cfg(test)]
+fn fetch_exe(root: &Path, candidate: &Candidate) -> Result<PathBuf, String> {
+    fetch_exe_with_progress(root, candidate, |_, _| {})
+}
+
+fn save_download_with_progress(
+    root: &Path,
+    candidate: &Candidate,
+    source: impl Read,
+    on_progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
     let directory = root.join(format!("v{}-{}", candidate.version, uuid::Uuid::new_v4()));
-    fs::create_dir_all(&directory).map_err(|error| format!("创建更新目录失败：{error}"))?;
+    fs::create_dir_all(&directory).map_err(|error| classify_io_error("创建更新目录", &error))?;
     let destination = directory.join(&candidate.asset.name);
     let partial = destination.with_extension("exe.part");
     let result = (|| {
         let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(&partial)
-            .map_err(|error| format!("创建更新文件失败：{error}"))?;
-        copy_verified(source, &mut file, candidate)?;
+            .map_err(|error| classify_io_error("创建更新文件", &error))?;
+        copy_verified_with_progress(source, &mut file, candidate, on_progress)?;
         drop(file);
-        fs::rename(&partial, &destination).map_err(|error| format!("完成更新文件保存失败：{error}"))?;
+        fs::rename(&partial, &destination).map_err(|error| classify_io_error("完成更新文件保存", &error))?;
         Ok(destination)
     })();
     if result.is_err() {
@@ -381,7 +509,22 @@ fn save_download(root: &Path, candidate: &Candidate, source: impl Read) -> Resul
     result
 }
 
+#[cfg(test)]
+fn save_download(root: &Path, candidate: &Candidate, source: impl Read) -> Result<PathBuf, String> {
+    save_download_with_progress(root, candidate, source, |_, _| {})
+}
+
 fn open_download_directory(path: &Path) -> Result<(), String> {
+    let display = path.to_string_lossy();
+    if path.is_file() && !display.contains('"') && !display.contains('\0') {
+        if std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{display}\""))
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
     let directory = path.parent().ok_or("更新文件目录无效")?;
     std::process::Command::new("explorer.exe").arg(directory).spawn()
         .map(|_| ()).map_err(|error| format!("EXE 已下载；打开所在文件夹失败：{error}"))
@@ -445,13 +588,26 @@ pub async fn download_update(app: AppHandle) -> Snapshot {
             state.candidate.clone()
         };
         let Some(candidate) = candidate else { return update_status(); };
+        let updates_root = crate::data_dir().join("updates");
+        if let Some(reused) = find_verified_cached_exe(&updates_root, &candidate) {
+            cleanup_old_updates(&updates_root, reused.parent());
+            return finish_download(&worker_app, &reused);
+        }
         mutate(&worker_app, |state| {
-            state.snapshot.status = "downloading".into(); state.snapshot.message = "正在下载新版 EXE…".into();
+            state.snapshot.status = "downloading".into();
+            state.snapshot.message = format_download_progress(0, candidate.asset.size);
         });
-        let path = match fetch_exe(&crate::data_dir().join("updates"), &candidate) {
+        let progress_app = worker_app.clone();
+        let path = match fetch_exe_with_progress(&updates_root, &candidate, move |done, total| {
+            mutate(&progress_app, |state| {
+                state.snapshot.status = "downloading".into();
+                state.snapshot.message = format_download_progress(done, total);
+            });
+        }) {
             Ok(path) => path,
             Err(error) => return failure(&worker_app, error),
         };
+        cleanup_old_updates(&updates_root, path.parent());
         finish_download(&worker_app, &path)
     }).await;
     match result {
@@ -625,5 +781,40 @@ mod tests {
         assert!(digest_sha256(Some("sha512:invalid")).is_err());
         let operation = Operation::begin().unwrap(); assert!(Operation::begin().is_none());
         drop(operation); assert!(Operation::begin().is_some());
+    }
+
+    #[test]
+    fn update_error_messages_progress_formatting_and_cache_cleanup_work() {
+        assert_eq!(format_download_progress(0, 10 * 1024 * 1024), "正在下载更新 0% (0.0 / 10.0 MB)");
+        assert_eq!(format_download_progress(5 * 1024 * 1024, 10 * 1024 * 1024), "正在下载更新 50% (5.0 / 10.0 MB)");
+        assert!(classify_http_status("检查更新", 429).contains("暂时受限"));
+        assert!(classify_http_status("下载更新", 404).contains("未找到"));
+        assert!(classify_http_status("下载更新", 503).contains("服务器暂时异常"));
+        assert!(classify_io_error("下载更新", &std::io::Error::new(std::io::ErrorKind::TimedOut, "t")).contains("超时"));
+        assert!(classify_io_error("下载更新", &std::io::Error::new(std::io::ErrorKind::ConnectionReset, "r")).contains("中断"));
+
+        let root = std::env::temp_dir().join(format!("gameready-update-cache-test-{}", uuid::Uuid::new_v4()));
+        let old_dir = root.join("v0.1.15-old");
+        let keep_other = root.join("custom-folder");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&keep_other).unwrap();
+        fs::write(old_dir.join("GameReady-0.1.15-windows-x64.exe"), b"old").unwrap();
+
+        let bytes = pe_bytes();
+        let mut candidate = inspect_release(release("v0.1.16"), "0.1.15").unwrap().1.unwrap();
+        candidate.sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
+        let saved = save_download(&root, &candidate, Cursor::new(&bytes)).unwrap();
+        assert_eq!(find_verified_cached_exe(&root, &candidate), Some(saved.clone()));
+
+        cleanup_old_updates(&root, saved.parent());
+        assert!(!old_dir.exists());
+        assert!(saved.exists());
+        assert!(keep_other.exists());
+
+        // 篡改后不得复用
+        fs::write(&saved, b"tampered").unwrap();
+        assert_eq!(find_verified_cached_exe(&root, &candidate), None);
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

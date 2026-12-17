@@ -1,12 +1,12 @@
 # GameReady
 
-Windows 便携单文件游戏工具，支持 LOL 配置守护与自动化、Steam/LOL 账号管理及 SFTP 备份。
+Windows 便携单文件游戏工具，采用 Obsidian Precision 界面，支持静默启动、LOL 配置守护与自动化、Steam/LOL 账号管理及 SFTP 备份。
 
-当前版本：**v0.1.27** · [下载 EXE](https://github.com/BigdataZjk/GameReady/releases/latest/download/gameready.exe) · [更新记录](https://github.com/BigdataZjk/GameReady/releases)
+当前版本：**v0.1.28** · [下载 EXE](https://github.com/BigdataZjk/GameReady/releases/latest/download/gameready.exe) · [更新记录](https://github.com/BigdataZjk/GameReady/releases)
 
 ## 功能
 
-- **英雄联盟**：配置守护（240 FPS）、账号管理与 WeGame 一键填入（内置 FakerInput 驱动）；客户端运行时支持按优先级自动用蓝精萃买英雄、战利品一键转蓝/橙精萃。
+- **英雄联盟**：配置守护（240 FPS）、WeGame 一键填入（内置 FakerInput）；自动买英雄防限流与预算沙盘、战利品转蓝/转橙（含星碑保护）。
 - **Steam**：一键覆盖设置，支持多账号切换、收藏与本机数据清理。
 - **SFTP 备份**：支持 NAS 同步 Steam 与 LOL 账号。
 

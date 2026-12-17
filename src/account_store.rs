@@ -278,17 +278,7 @@ pub fn set_favorite(path: &Path, name: &str, favorite: bool) -> Result<(), Strin
     crate::atomic_json(path, &store)
 }
 
-/// 删除便携目录中的完整账号，包含所有大小写变体和备份记录，避免刷新时重新出现。
-pub fn remove_account(path: &Path, name: &str) -> Result<(), String> {
-    let _guard = STORE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut store = load_locked(path)?;
-    let before = serde_json::to_vec(&store).map_err(|_| "账号数据序列化失败".to_string())?;
-    let removed_ids: BTreeSet<_> = store.accounts.iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
-        .filter_map(|(_, account)| account.steam_id64.clone()).collect();
-    store.deleted_accounts.entry(name.to_ascii_lowercase()).or_default().extend(removed_ids.iter().cloned());
-    store.accounts.retain(|key, _| !key.eq_ignore_ascii_case(name));
-    store.unassigned_login_times.retain(|sid, _| !removed_ids.contains(sid));
+fn remove_pending_for_account(store: &mut Store, name: &str) {
     // 通常队列与所属账号同名；对历史中错位的队列也按实际账号清理，并重映射索引。
     let mut positions = BTreeMap::new();
     for (key, account) in &mut store.accounts {
@@ -300,10 +290,24 @@ pub fn remove_account(path: &Path, name: &str) -> Result<(), String> {
         }
         account.pending = pending;
     }
-    store.pending_order = store.pending_order.into_iter().filter_map(|mut position| {
+    store.pending_order = store.pending_order.drain(..).filter_map(|mut position| {
         position.index = *positions.get(&(position.account.clone(), position.index))?;
         Some(position)
     }).collect();
+}
+
+/// 删除便携目录中的完整账号，包含所有大小写变体和备份记录，避免刷新时重新出现。
+pub fn remove_account(path: &Path, name: &str) -> Result<(), String> {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut store = load_locked(path)?;
+    let before = serde_json::to_vec(&store).map_err(|_| "账号数据序列化失败".to_string())?;
+    let removed_ids: BTreeSet<_> = store.accounts.iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .filter_map(|(_, account)| account.steam_id64.clone()).collect();
+    store.deleted_accounts.entry(name.to_ascii_lowercase()).or_default().extend(removed_ids.iter().cloned());
+    store.accounts.retain(|key, _| !key.eq_ignore_ascii_case(name));
+    store.unassigned_login_times.retain(|sid, _| !removed_ids.contains(sid));
+    remove_pending_for_account(&mut store, name);
     if serde_json::to_vec(&store).map_err(|_| "账号数据序列化失败".to_string())? != before {
         // 与删除一同提交失效标记，任何正在上传的旧快照都不能再写回账号回执。
         let has_pending = store.accounts.values().any(|account| !account.pending.is_empty());
@@ -320,6 +324,54 @@ pub fn remove_account(path: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn invalidate_confirmation_and_queue(store: &mut Store, name: &str, message: Option<&str>) {
+    let trimmed = name.trim();
+    for (key, account) in &mut store.accounts {
+        if key.eq_ignore_ascii_case(trimmed)
+            || account.confirmed_credential_key.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(trimmed))
+        {
+            account.confirmed_credential = None;
+            account.confirmed_credential_key = None;
+        }
+    }
+    remove_pending_for_account(store, trimmed);
+    if let Some(global) = store.backup.as_object_mut() {
+        let next = global.get("state_version").and_then(Value::as_u64).unwrap_or(0).saturating_add(1);
+        global.insert("state_version".into(), Value::from(next));
+        if let Some(msg) = message {
+            global.insert("message".into(), Value::String(msg.into()));
+        }
+    }
+}
+
+/// 单次加锁原子执行：清删除屏蔽、清旧登录确认与待同步队列、写入新密码并递增备份状态版本。
+pub fn set_credential_atomic(path: &Path, name: &str, password: &str, message: Option<&str>) -> Result<(), String> {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut store = load_locked(path)?;
+    let trimmed = name.trim();
+    store.deleted_accounts.retain(|key, _| !key.eq_ignore_ascii_case(trimmed));
+    for (key, account) in &mut store.accounts {
+        if key.eq_ignore_ascii_case(trimmed) { account.password = None; }
+    }
+    store.accounts.entry(trimmed.to_ascii_lowercase()).or_default().password = Some(password.into());
+    invalidate_confirmation_and_queue(&mut store, trimmed, message);
+    crate::atomic_json(path, &store)
+}
+
+/// 单次加锁原子执行：清密码、清登录确认与待同步队列并递增备份状态版本。
+#[allow(dead_code)]
+pub fn remove_credential_atomic(path: &Path, name: &str) -> Result<(), String> {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut store = load_locked(path)?;
+    let trimmed = name.trim();
+    for (key, account) in &mut store.accounts {
+        if key.eq_ignore_ascii_case(trimmed) { account.password = None; }
+    }
+    invalidate_confirmation_and_queue(&mut store, trimmed, None);
+    crate::atomic_json(path, &store)
+}
+
+#[cfg(test)]
 pub fn set_credential(path: &Path, name: &str, password: &str) -> Result<(), String> {
     let _guard = STORE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut store = load_locked(path)?;
@@ -332,6 +384,7 @@ pub fn set_credential(path: &Path, name: &str, password: &str) -> Result<(), Str
     crate::atomic_json(path, &store)
 }
 
+#[cfg(test)]
 pub fn remove_credential(path: &Path, name: &str) -> Result<(), String> {
     let _guard = STORE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut store = load_locked(path)?;
@@ -853,5 +906,40 @@ mod tests {
         assert_eq!(read_login_times(&path).unwrap()["76561197960265729"], 24);
         let mut expected = backup_fixture(); expected["revision"] = json!(24);
         assert_eq!(read_backup(&path).unwrap(), expected);
+    }
+
+    #[test]
+    fn atomic_credential_update_clears_confirmation_and_queue_in_one_write_and_is_rollback_safe() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let fixture = Fixture::new();
+        let path = fixture.path();
+        seed_credentials(&path, &[("Player", "old-fixture"), ("other", "keep-fixture")]);
+        write_backup(&path, &backup_fixture()).unwrap();
+        let before = fs::read(&path).unwrap();
+        // 目标文件被独占锁定时写入失败，旧密码、旧确认与旧队列必须完整保留。
+        let guard = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(&path).unwrap();
+        assert!(set_credential_atomic(&path, "PLAYER", "new-fixture", Some("密码已补充")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(guard);
+
+        set_credential_atomic(&path, "PLAYER", "new-fixture", Some("player：密码已补充，可点击同步")).unwrap();
+        let creds = read_credentials(&path).unwrap();
+        assert_eq!(creds["player"], "new-fixture");
+        assert_eq!(creds["other"], "keep-fixture");
+        let backup = read_backup(&path).unwrap();
+        assert!(backup["confirmed_credentials"].get("player").is_none());
+        assert_eq!(backup["confirmed_credentials"]["other"], "other-digest");
+        assert_eq!(backup["queue"].as_array().unwrap().len(), 1);
+        assert_eq!(backup["queue"][0]["account"], "other");
+        assert_eq!(backup["state_version"], 14);
+        assert_eq!(backup["message"], "player：密码已补充，可点击同步");
+
+        remove_credential_atomic(&path, "OTHER").unwrap();
+        assert!(!read_credentials(&path).unwrap().contains_key("other"));
+        let backup2 = read_backup(&path).unwrap();
+        assert!(backup2["confirmed_credentials"].get("other").is_none());
+        assert!(backup2["queue"].as_array().unwrap().is_empty());
+        assert_eq!(backup2["state_version"], 15);
     }
 }

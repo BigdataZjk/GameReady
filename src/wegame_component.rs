@@ -39,7 +39,7 @@ fn confirmed_installer_state() -> Result<()> {
 }
 
 pub fn lock_operation() -> Result<MutexGuard<'static, ()>> {
-    let guard = OPERATION.try_lock().map_err(|_| "正在填入或安装 WeGame 组件，请稍候".to_string())?;
+    let guard = crate::try_lock_unpoison(&OPERATION, "wegame_component::OPERATION", "正在填入或安装 WeGame 组件，请稍候")?;
     confirmed_installer_state()?;
     if NEEDS_RESTART.load(Ordering::Acquire) {
         return Err("组件安装要求重启 Windows；重启后即可使用填入".into());

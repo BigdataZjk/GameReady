@@ -296,30 +296,49 @@ fn write_runtime_store(path: &Path, store: &Store) -> Result<()> {
     crate::account_store::write_backup(path, &value).map_err(|message| error("local_error", &message, false))
 }
 
+fn edit_with_store<T>(f: impl FnOnce(&mut Store) -> Result<T>) -> Result<(T, Store)> {
+    let (value, store) = {
+        let _guard = crate::lock_unpoison(&STORE_LOCK, "backup::STORE_LOCK");
+        let path = crate::creds_path();
+        let mut store = read_store(&path)?;
+        apply_shared(&mut store, backup_settings::resolved(Game::Steam)?);
+        store.client_id = CLIENT_ID.clone();
+        store.state_version = store.state_version.saturating_add(1);
+        let value = f(&mut store)?;
+        write_runtime_store(&path, &store)?;
+        (value, store)
+    };
+    Ok((value, store))
+}
+
 fn edit<T>(f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
-    let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let path = crate::creds_path();
-    let mut store = read_store(&path)?;
-    apply_shared(&mut store, backup_settings::resolved(Game::Steam)?);
-    store.client_id = CLIENT_ID.clone();
-    store.state_version = store.state_version.saturating_add(1);
-    let value = f(&mut store)?;
-    write_runtime_store(&path, &store)?;
+    let (value, store) = edit_with_store(f)?;
     publish(&store);
     Ok(value)
 }
 
 // 本地凭据操作不能因 NAS 配置损坏而失败；仍严格返回本地账号存储错误。
-fn edit_local_at<T>(path: &Path, resolve: impl FnOnce() -> Option<Resolved>, action: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
-    let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+fn edit_local_at_returning<T>(
+    path: &Path,
+    resolve: impl FnOnce() -> Option<Resolved>,
+    action: impl FnOnce(&mut Store) -> Result<T>,
+) -> Result<(T, Store, bool)> {
+    let _guard = crate::lock_unpoison(&STORE_LOCK, "backup::STORE_LOCK");
     let mut store = read_store(path)?;
     let shared = resolve();
     let resolved = shared.is_some();
     if let Some(shared) = shared { apply_shared(&mut store, shared); }
+    store.client_id = CLIENT_ID.clone();
     let result = action(&mut store)?;
     store.state_version = store.state_version.saturating_add(1);
-    if resolved { write_runtime_store(path, &store)?; publish(&store); }
+    if resolved { write_runtime_store(path, &store)?; }
     else { write_store(path, &store)?; }
+    Ok((result, store, resolved))
+}
+
+fn edit_local_at<T>(path: &Path, resolve: impl FnOnce() -> Option<Resolved>, action: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+    let (result, store, resolved) = edit_local_at_returning(path, resolve, action)?;
+    if resolved { publish(&store); }
     Ok(result)
 }
 fn edit_local<T>(action: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
@@ -327,7 +346,7 @@ fn edit_local<T>(action: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
 }
 
 fn load() -> Result<Store> {
-    let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = crate::lock_unpoison(&STORE_LOCK, "backup::STORE_LOCK");
     let mut store = read_store(&crate::creds_path())?;
     if apply_shared(&mut store, backup_settings::resolved(Game::Steam)?) { write_runtime_store(&crate::creds_path(), &store)?; }
     // 同一 Data 配置分发到不同电脑时，仍使用各设备独立的远程锁身份。
@@ -335,11 +354,17 @@ fn load() -> Result<Store> {
     Ok(store)
 }
 
-fn publish(store: &Store) {
+fn publish_snapshot(snapshot: &Snapshot) {
     if let Some(app) = APP.get() {
-        let mut snapshot = store.snapshot();
-        snapshot.config.password.clear();
-        let _ = app.emit("backup-changed", snapshot);
+        let mut public = snapshot.clone();
+        public.config.password.clear();
+        let _ = app.emit("backup-changed", public);
+    }
+}
+
+fn publish(store: &Store) {
+    if APP.get().is_some() {
+        publish_snapshot(&store.snapshot());
     }
 }
 
@@ -352,19 +377,66 @@ pub fn login_backup_note(account: &str, password: Option<&str>) -> Option<String
     }
 }
 
-pub fn credentials_changed() -> Result<()> { edit_local(|_| Ok(())) }
 pub(crate) fn wake_shared_settings() { WAKE.notify_one(); }
+
+fn merge_shared_for_snapshot(store: &mut Store, shared: Option<Resolved>) {
+    if let Some(shared) = shared {
+        apply_shared(store, shared);
+    }
+}
+
+/// 单次加锁原子写入密码、清旧确认与队列并可选设置提示文案；释放锁后再推送快照。
+pub fn save_credential_atomic(account: &str, password: &str, message: Option<&str>) -> Result<Snapshot> {
+    let (store, resolved) = {
+        let _guard = crate::lock_unpoison(&STORE_LOCK, "backup::STORE_LOCK");
+        let path = crate::creds_path();
+        crate::account_store::set_credential_atomic(&path, account, password, message)
+            .map_err(|msg| error("local_error", &msg, false))?;
+        let mut store = read_store(&path)?;
+        let shared = backup_settings::resolved(Game::Steam).ok();
+        let resolved = shared.is_some();
+        merge_shared_for_snapshot(&mut store, shared);
+        store.client_id = CLIENT_ID.clone();
+        (store, resolved)
+    };
+    let snapshot = store.snapshot();
+    if resolved { publish_snapshot(&snapshot); }
+    Ok(snapshot)
+}
+
+#[allow(dead_code)]
+pub fn remove_credential_atomic(account: &str) -> Result<()> {
+    let (store, resolved) = {
+        let _guard = crate::lock_unpoison(&STORE_LOCK, "backup::STORE_LOCK");
+        let path = crate::creds_path();
+        crate::account_store::remove_credential_atomic(&path, account)
+            .map_err(|msg| error("local_error", &msg, false))?;
+        let mut store = read_store(&path)?;
+        let shared = backup_settings::resolved(Game::Steam).ok();
+        let resolved = shared.is_some();
+        merge_shared_for_snapshot(&mut store, shared);
+        store.client_id = CLIENT_ID.clone();
+        (store, resolved)
+    };
+    if resolved { publish(&store); }
+    Ok(())
+}
 
 /// 和备份快照写回串行删除，且使正在上传的旧批次失效，防止回执重新创建已删账号。
 pub fn remove_local_account(account: &str) -> Result<()> {
-    let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let path = crate::creds_path();
-    {
-        let _times = crate::LOGIN_TIMES_OP.lock().unwrap_or_else(|p| p.into_inner());
-        crate::account_store::remove_account(&path, account)
-            .map_err(|message| error("local_error", &message, false))?;
-    }
-    let store = read_store(&path)?;
+    let store = {
+        let _guard = crate::lock_unpoison(&STORE_LOCK, "backup::STORE_LOCK");
+        let path = crate::creds_path();
+        {
+            let _times = crate::lock_unpoison(&crate::LOGIN_TIMES_OP, "LOGIN_TIMES_OP");
+            crate::account_store::remove_account(&path, account)
+                .map_err(|message| error("local_error", &message, false))?;
+        }
+        let mut store = read_store(&path)?;
+        merge_shared_for_snapshot(&mut store, backup_settings::resolved(Game::Steam).ok());
+        store
+    };
+    crate::mark_deleted_accounts_dirty();
     publish(&store);
     Ok(())
 }
@@ -392,7 +464,7 @@ pub(crate) fn validate_config(config: &Config) -> Result<()> {
 
 pub fn save(config: Config) -> Result<Snapshot> {
     let settings = backup_settings::legacy_settings(Game::Steam, &config)?;
-    backup_settings::shared_backup_save(settings)?;
+    backup_settings::save_shared_settings(settings)?;
     get()
 }
 
@@ -516,13 +588,9 @@ pub fn save_password(account: &str, password: &str) -> Result<Snapshot> {
         return Err(error("format_error", "请输入有效账号和密码，不能含换行或 NUL", false));
     }
     // 不等待正在进行的登录，也不启动、关闭或切换 Steam。
-    let _steam_op = crate::STEAM_OP.try_lock()
-        .map_err(|_| error("busy", "Steam 账号操作进行中，请完成后补充密码", false))?;
-    crate::save_cred_by_name(account, password).map_err(|e| error("local_error", &e, false))?;
-    let snapshot = edit(|s| {
-        s.message = format!("{account}：密码已补充，可点击同步");
-        Ok(s.snapshot())
-    })?;
+    let _steam_op = crate::try_lock_unpoison(&crate::STEAM_OP, "STEAM_OP", "Steam 账号操作进行中，请完成后补充密码")
+        .map_err(|msg| error("busy", &msg, false))?;
+    let snapshot = save_credential_atomic(account, password, Some(&format!("{account}：密码已补充，可点击同步")))?;
     if let Some(app) = APP.get() { let _ = app.emit("steam-accounts-changed", ()); }
     Ok(snapshot)
 }
@@ -626,10 +694,37 @@ struct Remote {
     fingerprint: String,
 }
 
+fn classify_ssh_error(err: &russh::Error) -> &'static str {
+    match err {
+        russh::Error::IO(io_err) => match io_err.kind() {
+            std::io::ErrorKind::ConnectionRefused => "连接被拒绝",
+            std::io::ErrorKind::TimedOut => "连接超时",
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::UnexpectedEof => "连接已断开",
+            std::io::ErrorKind::AddrNotAvailable => "地址不可用",
+            _ => {
+                let raw = io_err.to_string().to_ascii_lowercase();
+                if raw.contains("dns") || raw.contains("no such host") || raw.contains("failed to lookup") || raw.contains("getaddrinfo") || raw.contains("11001") {
+                    "无法解析域名"
+                } else if raw.contains("unreachable") || raw.contains("10051") || raw.contains("10065") {
+                    "网络不可达"
+                } else {
+                    "网络 I/O 异常"
+                }
+            }
+        },
+        russh::Error::InactivityTimeout => "连接空闲超时",
+        russh::Error::Disconnect => "服务器主动断开连接",
+        russh::Error::ConnectionTimeout => "SSH 握手超时",
+        _ => "SSH 握手或协议异常",
+    }
+}
+
 async fn timed<T>(future: impl std::future::Future<Output = std::result::Result<T, russh::Error>>, stage: &str) -> Result<T> {
     tokio::time::timeout(Duration::from_secs(15), future).await
         .map_err(|_| error("network_error", &format!("{stage}超时，稍后自动重试"), true))?
-        .map_err(|_| error("network_error", &format!("{stage}失败，请检查域名、公网端口和 SFTP 服务"), true))
+        .map_err(|e| error("network_error", &format!("{stage}失败（{}），请检查域名、公网端口和 SFTP 服务", classify_ssh_error(&e)), true))
 }
 
 impl Remote {
@@ -641,7 +736,7 @@ impl Remote {
         let ssh_config = client::Config { inactivity_timeout: Some(Duration::from_secs(35)), ..Default::default() };
         let connected = timed(client::connect(Arc::new(ssh_config), (config.host.as_str(), config.port), handler), "SSH 连接").await;
         if mismatch.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(error("host_key_error", "NAS 主机密钥与已保存记录不一致，连接已停止；请核对服务器，确认更换后关闭程序并更新对应账号 JSON 中的 NAS 主机指纹", false));
+            return Err(error("host_key_error", "NAS 主机密钥与已保存记录不一致，连接已停止；请核对服务器，确认更换后关闭程序并清理 Data/backup-settings.json 中的主机指纹后重新测试", false));
         }
         let mut ssh = connected?;
         if !timed(ssh.authenticate_password(&config.username, &config.password), "NAS 登录").await?.success() {
@@ -766,6 +861,17 @@ impl Remote {
         result
     }
 
+    /// 通过在同级目录短暂创建探针目录获取 NAS 服务端当前时钟，消除客户端与 NAS 时钟偏差。
+    async fn server_time_near(&self, lock: &str) -> Option<i64> {
+        let probe = format!("{lock}.clock-{}", Uuid::new_v4());
+        if self.sftp.mkdir(&probe, FileAttributes::default()).await.is_err() {
+            return None;
+        }
+        let mtime = self.sftp.stat(&probe).await.ok().and_then(|a| a.attrs.mtime).map(i64::from);
+        let _ = self.sftp.rmdir(&probe).await;
+        mtime
+    }
+
     async fn acquire(&self, lock: &str, client_id: &str) -> Result<String> {
         if let Err(original) = self.sftp.mkdir(lock, FileAttributes::default()).await {
             let attrs = self.sftp.stat(lock).await.map_err(|_| sftp_error("取得远程写锁", original))?;
@@ -774,8 +880,23 @@ impl Remote {
                 (f.filename.starts_with("owner-") || f.filename.starts_with("next-") || f.filename == "next.txt"));
             let own = !files.is_empty() && files.iter().filter(|f| f.filename.starts_with("owner-"))
                 .any(|f| f.filename.starts_with(&format!("owner-{client_id}")));
-            // 单次提交最多 60 秒；跨设备异常退出的锁等待 10 分钟再恢复。
-            let stale = attrs.attrs.mtime.is_some_and(|t| now() / 1000 - i64::from(t) > 600);
+            // 优先使用 NAS 服务端参考时间与锁目录/内部文件最新 mtime 比对，避免跨机时钟偏移误抢在途锁。
+            let latest_lock_mtime = attrs.attrs.mtime.map(i64::from).into_iter()
+                .chain(files.iter().filter_map(|f| f.attrs.mtime.map(i64::from)))
+                .max();
+            let stale = if !own && known {
+                if let Some(lock_mtime) = latest_lock_mtime {
+                    let reference_now = match self.server_time_near(lock).await {
+                        Some(server_now) => server_now,
+                        None => now() / 1000,
+                    };
+                    reference_now.saturating_sub(lock_mtime) > 600
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             if !known || (!own && !stale) {
                 return Err(error("remote_busy", "NAS 文件正被其他设备同步，记录保留，稍后自动重试", true));
             }
@@ -901,18 +1022,110 @@ pub async fn test(config: Config) -> Result<TestReport> {
     backup_settings::shared_backup_test(settings).await
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SyncConvergence {
+    Obsolete,
+    Succeeded,
+    VerificationWriteFailed,
+    TransferFailed,
+}
+
+fn has_auto_work(store: &Store) -> bool {
+    if store.blocked || store.status == "config_conflict" {
+        return false;
+    }
+    if store.config.enabled && !store.credentials_seeded {
+        return true;
+    }
+    store.queue.iter().any(|p| upload_allowed(store, p) && (store.config.enabled || p.manual))
+}
+
+fn next_worker_wait(store: &Store, now_ms: i64) -> Option<Duration> {
+    if !has_auto_work(store) {
+        return None;
+    }
+    if store.next_retry_ms > now_ms {
+        let wait_ms = (store.next_retry_ms - now_ms).clamp(1_000, 300_000) as u64;
+        Some(Duration::from_millis(wait_ms))
+    } else if store.next_retry_ms > 0 {
+        Some(Duration::from_secs(1))
+    } else {
+        None
+    }
+}
+
+fn reconcile_sync_result(
+    s: &mut Store,
+    sent_revision: u64,
+    sent_queue: &[Pending],
+    account: Option<&str>,
+    force: bool,
+    missing_count: usize,
+    result: &Result<()>,
+    verification: &Result<()>,
+) -> SyncConvergence {
+    let config_changed = s.revision != sent_revision
+        || matches!(verification, Err(e) if e.code == "config_changed");
+    if config_changed {
+        if s.status == "syncing" {
+            s.status = if s.config.enabled { "pending" } else { "disabled" }.into();
+            s.message = "同步期间配置已改变，等待按当前配置重新同步".into();
+        }
+        return SyncConvergence::Obsolete;
+    }
+    match result {
+        Ok(()) => {
+            s.acknowledge(sent_queue);
+            s.last_success_ms = Some(now());
+            s.failures = 0;
+            s.blocked = false;
+            s.next_retry_ms = 0;
+            if let Err(ver_err) = verification {
+                s.verified = false;
+                s.status = if s.queue.is_empty() { ver_err.code.clone() } else { "pending".into() };
+                s.message = format!("账号已同步至 NAS，但更新校验状态失败：{}", ver_err.message);
+                SyncConvergence::VerificationWriteFailed
+            } else {
+                s.verified = true;
+                s.status = if s.queue.is_empty() { "idle" } else { "pending" }.into();
+                s.message = match account {
+                    Some(account) => format!("{account}：同步成功"),
+                    None => format!("同步成功：已同步 {} 个账号，远程重复账号已合并", sent_queue.len()),
+                };
+                if force && account.is_none() && missing_count > 0 {
+                    s.message.push_str(&format!("；{missing_count} 个账号待补充密码"));
+                }
+                SyncConvergence::Succeeded
+            }
+        }
+        Err(e) => {
+            s.verified = false;
+            s.failures = s.failures.saturating_add(1);
+            s.blocked = !e.retryable;
+            s.status = e.code.clone();
+            s.message = e.message.clone();
+            s.next_retry_ms = if e.retryable {
+                now() + i64::from(30 * (1u32 << s.failures.min(4))).min(300) * 1000
+            } else {
+                0
+            };
+            SyncConvergence::TransferFailed
+        }
+    }
+}
+
 pub async fn sync(force: bool, account: Option<&str>) -> Result<Snapshot> {
     let _guard = SYNC_LOCK.lock().await;
     let _transfer = TRANSFER_LOCK.lock().await;
     let mut store = load()?;
-    if !force && !store.config.enabled { return Ok(store.snapshot()); }
+    if !force && !has_auto_work(&store) { return Ok(store.snapshot()); }
     // 旧队列仍需登录证明；只有用户明确手动同步的记录可绕过此自动备份前提。
     if store.queue.iter().any(|p| !upload_allowed(&store, p)) {
         edit(|s| { prune_unconfirmed(s); Ok(()) })?;
         store = load()?;
     }
     let mut missing_count = 0;
-    if force || !store.credentials_seeded {
+    if force || (store.config.enabled && !store.credentials_seeded) {
         edit(|s| {
             let inventory = inventory(&s.confirmed_credentials)?;
             missing_count = inventory.missing.len();
@@ -925,20 +1138,33 @@ pub async fn sync(force: bool, account: Option<&str>) -> Result<Snapshot> {
             Ok(())
         })?;
         store = load()?;
-        if !force && !store.config.enabled { return Ok(store.snapshot()); }
+        if !force && !has_auto_work(&store) { return Ok(store.snapshot()); }
     }
     if force {
         store.queue.retain(|p| account.is_none_or(|a| p.account.eq_ignore_ascii_case(a)));
         if store.queue.is_empty() {
-            return edit(|s| {
+            let (_, updated) = edit_with_store(|s| {
                 s.message = if account.is_some() { "该账号已同步，无需重复上传".into() }
                     else if missing_count > 0 { format!("暂无可同步账号，{missing_count} 个账号待补充密码") }
                     else { "所有账号均已同步".into() };
-                Ok(s.snapshot())
-            });
+                Ok(())
+            })?;
+            let snapshot = updated.snapshot();
+            publish_snapshot(&snapshot);
+            return Ok(snapshot);
+        }
+    } else {
+        // 自动备份关闭时，仅允许重试先前手动触发失败的记录。
+        let enabled = store.config.enabled;
+        let confirmed = &store.confirmed_credentials;
+        store.queue.retain(|p| {
+            valid_credential(&p.account, &p.password)
+                && (p.manual || (enabled && credential_confirmed(confirmed, &p.account, &p.password)))
+        });
+        if store.queue.is_empty() || store.blocked || now() < store.next_retry_ms {
+            return Ok(store.snapshot());
         }
     }
-    if !force && (store.queue.is_empty() || store.blocked || now() < store.next_retry_ms) { return Ok(store.snapshot()); }
     validate_config(&store.config)?;
     edit(|s| { s.status = "syncing".into(); s.message = "正在连接 NAS 并合并账号文件".into(); Ok(()) })?;
     let result = async {
@@ -957,40 +1183,38 @@ pub async fn sync(force: bool, account: Option<&str>) -> Result<Snapshot> {
         result
     }.await;
     let verification = backup_settings::verification(Game::Steam, &store.config, store.shared_generation, result.is_ok());
-    if let Err(error) = verification { return Err(error); }
-    let mut obsolete = false;
-    let snapshot = edit(|s| {
-        if s.revision != store.revision { obsolete = true; WAKE.notify_one(); return Ok(s.snapshot()); }
-        match &result {
-            Ok(()) => {
-                s.verified = true;
-                s.acknowledge(&store.queue);
-                s.last_success_ms = Some(now());
-                s.failures = 0; s.blocked = false; s.next_retry_ms = 0;
-                s.status = if s.queue.is_empty() { "idle" } else { "pending" }.into();
-                s.message = match account {
-                    Some(account) => format!("{account}：同步成功"),
-                    None => format!("同步成功：已同步 {} 个账号，远程重复账号已合并", store.queue.len()),
-                };
-                if force && account.is_none() && missing_count > 0 {
-                    s.message.push_str(&format!("；{missing_count} 个账号待补充密码"));
-                }
-                if !s.queue.is_empty() { WAKE.notify_one(); }
-            }
-            Err(e) => {
-                s.verified = false;
-                s.failures = s.failures.saturating_add(1);
-                s.blocked = !e.retryable;
-                s.status = e.code.clone(); s.message = e.message.clone();
-                s.next_retry_ms = if e.retryable { now() + i64::from(30 * (1u32 << s.failures.min(4))).min(300) * 1000 } else { 0 };
-            }
+    // 无论 verification 是否失败，都必须收敛状态、落盘并 publish，彻底杜绝永卡 syncing。
+    let (convergence, updated_store, _) = edit_local_at_returning(
+        &crate::creds_path(),
+        || backup_settings::resolved(Game::Steam).ok(),
+        |s| {
+            let conv = reconcile_sync_result(
+                s, store.revision, &store.queue, account, force, missing_count, &result, &verification,
+            );
+            Ok(conv)
+        },
+    )?;
+    let snapshot = updated_store.snapshot();
+    publish_snapshot(&snapshot);
+    match convergence {
+        SyncConvergence::Obsolete => {
+            WAKE.notify_one();
+            return Err(error("config_changed", "同步期间配置已改变，请按当前配置重新同步", false));
         }
-        Ok(s.snapshot())
-    })?;
-    if obsolete { return Err(error("config_changed", "同步期间配置已改变，请按当前配置重新同步", false)); }
-    match result {
-        Ok(()) => { crate::log("acct", "Steam 账号备份完成", "NAS 账号文件已合并并读回确认；密码不写入日志", true); Ok(snapshot) }
-        Err(e) => {
+        SyncConvergence::Succeeded => {
+            if !updated_store.queue.is_empty() { WAKE.notify_one(); }
+            crate::log("acct", "Steam 账号备份完成", "NAS 账号文件已合并并读回确认；密码不写入日志", true);
+            Ok(snapshot)
+        }
+        SyncConvergence::VerificationWriteFailed => {
+            if !updated_store.queue.is_empty() { WAKE.notify_one(); }
+            let ver_err = verification.unwrap_err();
+            crate::log("acct", "Steam 账号备份校验状态回写失败", &ver_err.message, false);
+            Err(ver_err)
+        }
+        SyncConvergence::TransferFailed => {
+            let e = result.unwrap_err();
+            if e.retryable { WAKE.notify_one(); }
             if force || store.status != e.code { crate::log("acct", "Steam 账号备份未完成", &e.message, false); }
             Err(e)
         }
@@ -1001,8 +1225,23 @@ pub fn start(app: tauri::AppHandle) {
     let _ = APP.set(app);
     tauri::async_runtime::spawn(async {
         loop {
-            let _ = sync(false, None).await;
-            tokio::select! { _ = WAKE.notified() => (), _ = tokio::time::sleep(Duration::from_secs(15)) => () }
+            let sync_result = sync(false, None).await;
+            let wait = match load() {
+                Ok(store) => next_worker_wait(&store, now()),
+                Err(_) => match sync_result {
+                    Err(e) if e.retryable => Some(Duration::from_secs(30)),
+                    _ => None,
+                },
+            };
+            match wait {
+                Some(duration) => {
+                    tokio::select! {
+                        _ = WAKE.notified() => (),
+                        _ = tokio::time::sleep(duration) => (),
+                    }
+                }
+                None => WAKE.notified().await,
+            }
         }
     });
 }
@@ -1019,6 +1258,7 @@ use russh_sftp::protocol::{Attrs, Data, File as RemoteFile, Handle, Name, Status
 struct Files {
     files: BTreeMap<String, Vec<u8>>,
     dirs: BTreeMap<String, u32>,
+    clock_offset_secs: i64,
     deny_replace: bool,
     truncate_read: bool,
     fail_confirmation: bool,
@@ -1136,7 +1376,8 @@ impl russh_sftp::server::Handler for Sftp {
     async fn mkdir(&mut self, id: u32, path: String, _: FileAttributes) -> std::result::Result<Status, Self::Error> {
         let mut files = self.files.lock().unwrap();
         if files.dirs.contains_key(&path) { return Err(StatusCode::Failure); }
-        files.dirs.insert(path, (now() / 1000) as u32);
+        let server_secs = (now() / 1000).saturating_add(files.clock_offset_secs).max(0) as u32;
+        files.dirs.insert(path, server_secs);
         Ok(ok(id))
     }
     async fn rmdir(&mut self, id: u32, path: String) -> std::result::Result<Status, Self::Error> {
@@ -1382,6 +1623,27 @@ async fn openssh_rename_extension_and_network_outage() {
     let err = Remote::connect(&f.config).await.err().unwrap();
     assert_eq!(err.code, "network_error"); assert!(err.retryable);
     assert_eq!(store.queue.len(), 1);
+}
+
+#[tokio::test]
+async fn server_clock_skew_does_not_steal_active_remote_lock() {
+    let f = fixture().await;
+    // 模拟 NAS 服务器时钟比客户端慢 1 小时（-3600 秒）
+    f.files.lock().unwrap().clock_offset_secs = -3600;
+    let a = Remote::connect(&f.config).await.unwrap();
+    let b = Remote::connect(&f.config).await.unwrap();
+    let lock = "/accounts.txt.gameready-lock";
+    let owner = a.acquire(lock, "device-a").await.unwrap();
+    // 虽 NAS mtime 比客户端小 3600 秒，但用服务端参考时钟差为 0 秒，绝不误抢！
+    assert_eq!(b.acquire(lock, "device-b").await.unwrap_err().code, "remote_busy");
+    // 当锁目录确实比 NAS 服务端时间旧超过 600 秒后，才允许安全接管。
+    let server_now = (now() / 1000 - 3600) as u32;
+    f.files.lock().unwrap().dirs.insert(lock.into(), server_now - 601);
+    let new_owner = b.acquire(lock, "device-b").await.unwrap();
+    assert!(!f.files.lock().unwrap().files.contains_key(&format!("{lock}/owner-{owner}")));
+    b.release(lock, &new_owner).await.unwrap();
+    a.close().await;
+    b.close().await;
 }
 }
 
@@ -1818,5 +2080,112 @@ mod tests {
         let mut restored: Store = serde_json::from_slice(&serde_json::to_vec(&restored).unwrap()).unwrap();
         prepare_manual(&mut restored, &inventory, None).unwrap();
         assert!(restored.queue.is_empty());
+    }
+
+    #[test]
+    fn verification_failure_never_leaves_store_stuck_in_syncing() {
+        let mut store = Store::default();
+        store.config.enabled = true;
+        store.revision = 5;
+        store.status = "syncing".into();
+        store.confirm_success("player", "fixture-pass", "登录确认").unwrap();
+        let sent = store.queue.clone();
+
+        // 场景 1：verification 返回 config_changed -> 收敛为 Obsolete 且不再处于 syncing
+        let mut s1 = store.clone();
+        let conv = reconcile_sync_result(
+            &mut s1, 5, &sent, None, false, 0,
+            &Ok(()), &Err(error("config_changed", "配置已变更", false)),
+        );
+        assert_eq!(conv, SyncConvergence::Obsolete);
+        assert_ne!(s1.status, "syncing");
+        assert_eq!(s1.status, "pending");
+
+        // 场景 2：上传成功但 verification 本地写盘失败 -> 清队且退出 syncing
+        let mut s2 = store.clone();
+        let conv = reconcile_sync_result(
+            &mut s2, 5, &sent, None, false, 0,
+            &Ok(()), &Err(error("local_error", "磁盘占用", false)),
+        );
+        assert_eq!(conv, SyncConvergence::VerificationWriteFailed);
+        assert_ne!(s2.status, "syncing");
+        assert_eq!(s2.status, "local_error");
+        assert!(s2.queue.is_empty());
+        assert!(!s2.verified);
+
+        // 场景 3：上传失败且 verification 也失败 -> 按传输失败回写并设置退避
+        let mut s3 = store.clone();
+        let conv = reconcile_sync_result(
+            &mut s3, 5, &sent, None, false, 0,
+            &Err(error("network_error", "网络超时", true)),
+            &Err(error("local_error", "磁盘占用", false)),
+        );
+        assert_eq!(conv, SyncConvergence::TransferFailed);
+        assert_eq!(s3.status, "network_error");
+        assert!(s3.next_retry_ms > 0);
+        assert!(!s3.blocked);
+    }
+
+    #[test]
+    fn remove_local_account_merge_keeps_shared_connection_and_verified_state() {
+        let config = Config {
+            enabled: true,
+            host: "nas.example.test".into(),
+            port: 2022,
+            username: "fixture".into(),
+            password: "fixture-password".into(),
+            remote_path: "/GameReady/accounts.txt".into(),
+            fingerprint: "SHA256:fixture".into(),
+        };
+        let mut store = Store::default();
+        store.shared_target = backup_settings::target_digest(&config);
+        store.shared_generation = 2;
+        store.verified = true;
+        // 模拟 write_runtime_store 落盘后清空了 accounts.json 中的连接凭据
+        assert!(store.config.host.is_empty());
+        let before = store.snapshot_from_inventory(Ok(Inventory { available: vec![], credentials: vec![], missing: vec![] }));
+        assert!(!before.config_verified);
+
+        merge_shared_for_snapshot(&mut store, Some(shared_fixture(&config, 2, true)));
+        let after = store.snapshot_from_inventory(Ok(Inventory { available: vec![], credentials: vec![], missing: vec![] }));
+        assert_eq!(after.config.host, "nas.example.test");
+        assert!(after.config_verified);
+    }
+
+    #[test]
+    fn disabled_auto_backup_still_retries_manual_items_and_idle_worker_sleeps_indefinitely() {
+        let mut store = Store::default();
+        store.config.enabled = false;
+        store.credentials_seeded = true;
+        assert!(!has_auto_work(&store));
+        assert_eq!(next_worker_wait(&store, 1_000), None);
+
+        // 加入手动同步失败记录后，即使自动备份关闭也应继续安排精确退避重试
+        store.queue.push(Pending {
+            id: "manual-1".into(),
+            account: "player".into(),
+            password: "fixture-password".into(),
+            source: "手动同步".into(),
+            ts_ms: 500,
+            manual: true,
+        });
+        store.next_retry_ms = 25_000;
+        assert!(has_auto_work(&store));
+        assert_eq!(next_worker_wait(&store, 5_000), Some(Duration::from_secs(20)));
+
+        // 被永久阻塞时不再空转唤醒
+        store.blocked = true;
+        assert!(!has_auto_work(&store));
+        assert_eq!(next_worker_wait(&store, 5_000), None);
+    }
+
+    #[test]
+    fn ssh_error_classification_is_chinese_and_never_leaks_credentials() {
+        let refused = russh::Error::IO(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"));
+        assert_eq!(classify_ssh_error(&refused), "连接被拒绝");
+        let timeout = russh::Error::IO(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"));
+        assert_eq!(classify_ssh_error(&timeout), "连接超时");
+        let dns = russh::Error::IO(std::io::Error::other("failed to lookup address information: dns"));
+        assert_eq!(classify_ssh_error(&dns), "无法解析域名");
     }
 }

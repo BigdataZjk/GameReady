@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param([switch]$Clean)
 
 $ErrorActionPreference = 'Stop'
@@ -77,7 +77,9 @@ try {
     } elseif ($env:RUSTFLAGS) {
         $flags += $env:RUSTFLAGS.Split(' ', [StringSplitOptions]::RemoveEmptyEntries)
     }
-    foreach ($prefix in @($env:USERPROFILE, $env:CARGO_HOME, $projectRoot) | Where-Object { $_ } | Select-Object -Unique) {
+    $remapPrefixes = @($env:USERPROFILE, $env:CARGO_HOME, $env:LOCALAPPDATA, $env:TEMP, $projectRoot) |
+        Where-Object { $_ -and $_.Length -ge 4 } | Select-Object -Unique
+    foreach ($prefix in $remapPrefixes) {
         $replacement = if ($prefix -eq $projectRoot) { 'C:/build/GameReady' } else { 'C:/build/user' }
         $flags += "--remap-path-prefix=$prefix=$replacement"
         $flags += "--remap-path-prefix=$($prefix.Replace('\', '/'))=$replacement"
@@ -91,9 +93,11 @@ try {
     [void](New-Item -ItemType Directory -Path $releaseDir -Force)
     $builtExe = Join-Path $projectRoot 'target/release/gameready.exe'
     $bytes = [IO.File]::ReadAllBytes($builtExe)
+    $scanPrefixes = @($env:USERPROFILE, $env:CARGO_HOME, $env:LOCALAPPDATA, $env:TEMP, $projectRoot) |
+        Where-Object { $_ -and $_.Length -ge 4 } | Select-Object -Unique
     foreach ($encoding in @([Text.Encoding]::UTF8, [Text.Encoding]::Unicode)) {
         $contents = $encoding.GetString($bytes)
-        foreach ($prefix in @($env:USERPROFILE, $env:CARGO_HOME, $projectRoot) | Where-Object { $_ }) {
+        foreach ($prefix in $scanPrefixes) {
             foreach ($variant in @($prefix, $prefix.Replace('\', '/'))) {
                 if ($contents.IndexOf($variant, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
                     throw 'Release executable still contains a local build path; publishing stopped'
@@ -127,11 +131,24 @@ try {
             }
         } finally { $stream.Dispose(); $sha256.Dispose() }
     }
-    # 校验完成后，在替换前停止并等待退出，缩短关闭程序到更新完成的间隔。
+    # 校验完成后，在替换前停止并等待退出，缩短关闭程序到更新完成的间隔；采用同卷临时文件原子替换。
     Stop-GameReadyProcesses
-    Copy-Item -LiteralPath $builtExe -Destination (Join-Path $projectRoot 'gameready.exe') -Force
-    Copy-Item -LiteralPath $builtExe -Destination $desktopExe -Force
-    if ((Get-FileHash -LiteralPath $desktopExe).Hash -ne (Get-FileHash -LiteralPath $builtExe).Hash) {
+    $builtHash = (Get-FileHash -LiteralPath $builtExe -Algorithm SHA256).Hash
+    foreach ($targetExe in @((Join-Path $projectRoot 'gameready.exe'), $desktopExe)) {
+        $targetDir = Split-Path -Parent $targetExe
+        $tempExe = Join-Path $targetDir ("gameready.{0}.tmp" -f [guid]::NewGuid().ToString('N'))
+        try {
+            Copy-Item -LiteralPath $builtExe -Destination $tempExe -Force
+            if ((Get-FileHash -LiteralPath $tempExe -Algorithm SHA256).Hash -ne $builtHash) {
+                throw "Staged executable verification failed for $targetExe"
+            }
+            Move-Item -LiteralPath $tempExe -Destination $targetExe -Force
+        } catch {
+            if (Test-Path -LiteralPath $tempExe) { Remove-Item -LiteralPath $tempExe -Force -ErrorAction SilentlyContinue }
+            throw
+        }
+    }
+    if ((Get-FileHash -LiteralPath $desktopExe -Algorithm SHA256).Hash -ne $builtHash) {
         throw 'Desktop executable verification failed'
     }
     Write-Output 'Desktop gameready.exe updated and verified'

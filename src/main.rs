@@ -281,13 +281,97 @@ mod tests {
 }
 use vdf::Account as RawAccount;
 
-/// 托盘唤起主窗口
+/// 统一锁获取：若锁因历史 panic 中毒则自动恢复并记录日志，避免连锁 panic。
+pub(crate) fn lock_unpoison<'a, T>(mutex: &'a Mutex<T>, name: &str) -> std::sync::MutexGuard<'a, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            report_poisoned_lock(name);
+            poisoned.into_inner()
+        }
+    }
+}
+
+/// 统一非阻塞锁获取：仅对 WouldBlock 报忙；对 Poisoned 恢复 guard 并记录日志，防止永久假死。
+pub(crate) fn try_lock_unpoison<'a, T>(
+    mutex: &'a Mutex<T>,
+    name: &str,
+    busy_msg: &str,
+) -> Result<std::sync::MutexGuard<'a, T>, String> {
+    match mutex.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::WouldBlock) => Err(busy_msg.to_string()),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            report_poisoned_lock(name);
+            Ok(poisoned.into_inner())
+        }
+    }
+}
+
+fn report_poisoned_lock(name: &str) {
+    eprintln!("[GameReady] 互斥锁 {name} 曾发生中毒，已自动恢复");
+    // LOG_STATE 自身绝不递归调用 log() 防止死锁；仅在主应用启动后落盘日志避免污染单元测试环境。
+    if name != "LOG_STATE" && APP.get().is_some() {
+        log("acct", "互斥锁状态已恢复", &format!("检测到锁 {name} 异常中毒，已自动恢复继续运行"), false);
+    }
+}
+
+/// 托盘唤起主窗口（兼容最小化到任务栏状态）
 fn show_main(app: &tauri::AppHandle) {
     use tauri::Manager;
     if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
     }
+}
+
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// 统一优雅退出清理（幂等）：取消 LOL 自动化任务，停止并限时 join LOL 配置守护以落盘日志。
+fn graceful_shutdown() {
+    if SHUTTING_DOWN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = crate::lol_tools::lol_tools_stop();
+    if let Some(cell) = GUARD.get() {
+        let handle = {
+            let mut g = lock_unpoison(cell, "GUARD");
+            match g.take() {
+                Some(h) => {
+                    h.stop_flag.store(true, Ordering::SeqCst);
+                    set_guard_running(false);
+                    Some(h)
+                }
+                None => None,
+            }
+        };
+        if let Some(h) = handle {
+            let finished = h.done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            if finished {
+                let _ = h.thread.join();
+            }
+            let summary = GuardSummary {
+                count: h.count.load(Ordering::SeqCst),
+                elapsed_ms: now_ms().saturating_sub(h.start_ms),
+            };
+            log(
+                "lol",
+                "LOL 守护停止",
+                &format!(
+                    "程序退出时自动停止，累计覆盖 {} 轮，累计运行 {}。",
+                    summary.count,
+                    fmt_duration(summary.elapsed_ms)
+                ),
+                true,
+            );
+        }
+    }
+}
+
+fn graceful_exit(app: &tauri::AppHandle) {
+    graceful_shutdown();
+    app.exit(0);
 }
 
 fn main() {
@@ -297,7 +381,7 @@ fn main() {
     }
 
     // ② 进入 Tauri 主界面（同进程，无需重启）
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         // 单实例（防多开）：二次启动 exe 时不新建实例，直接唤起已有主窗口。
         // single-instance 必须最先注册
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -373,7 +457,7 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "tray-show" => show_main(app),
-                    "tray-quit" => app.exit(0),
+                    "tray-quit" => graceful_exit(app),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -383,6 +467,11 @@ fn main() {
                 })
                 .build(app)?;
 
+            // 主窗口配置默认 visible: false，根据 start_minimized 决定是否立即显示，实现真·零闪窗静默启动
+            if !load_settings().start_minimized {
+                show_main(app.handle());
+            }
+
             // ④ 进程活跃监听（R1 绿点）：后台轮询 LOL / Steam 客户端，变化时推 "game-active"
             spawn(app.handle().clone());
             backup_settings::start(app.handle().clone());
@@ -391,8 +480,14 @@ fn main() {
             update::start(app.handle().clone());
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("GameReady 运行失败");
+        .build(tauri::generate_context!())
+        .expect("GameReady 初始化失败");
+
+    app.run(|_app_handle, event| {
+        if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
+            graceful_shutdown();
+        }
+    });
 }
 
 // 设置与数据目录
@@ -510,15 +605,70 @@ pub fn detect_default_roots() -> (Option<String>, Option<String>) {
     (detect_lol_root(), detect_steam_root())
 }
 
-/// 按 D、C、E 盘顺序探测 WeGame 安装目录，忽略路径大小写。
+/// 校验并规范化 LOL 候选路径（若指向 LeagueClient 子目录则自动回退到父目录）。
+fn normalize_lol_candidate(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() { return None; }
+    let path = PathBuf::from(trimmed);
+    if path.is_file() {
+        let parent = path.parent()?;
+        return normalize_lol_candidate(&parent.to_string_lossy());
+    }
+    if path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("leagueclient")) {
+        if let Some(parent) = path.parent() {
+            if lol_root_ok(parent) {
+                return Some(parent.to_string_lossy().to_string());
+            }
+        }
+    }
+    if lol_root_ok(&path) {
+        return Some(path.to_string_lossy().to_string());
+    }
+    None
+}
+
+/// 优先探测注册表与常见盘符（C..H）下的 WeGame/腾讯游戏安装目录，均经 lol_root_ok 严格校验。
 fn detect_lol_root() -> Option<String> {
-    for drive in ["D:", "C:", "E:"] {
+    // ① 注册表常见安装记录
+    let reg_sources: &[(winreg::HKEY, &str, &[&str])] = &[
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Tencent\LOL", &["InstallPath", "Path", "AppPath"]),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Tencent\LOL", &["InstallPath", "Path", "AppPath"]),
+        (HKEY_CURRENT_USER, r"Software\Tencent\LOL", &["InstallPath", "Path", "AppPath"]),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\英雄联盟", &["InstallLocation", "DisplayIcon"]),
+        (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall\英雄联盟", &["InstallLocation", "DisplayIcon"]),
+    ];
+    for (hive, subkey, values) in reg_sources {
+        if let Ok(key) = RegKey::predef(*hive).open_subkey(subkey) {
+            for val_name in *values {
+                if let Ok(raw) = key.get_value::<String, _>(val_name) {
+                    if let Some(found) = normalize_lol_candidate(&raw) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+
+    // ② 常见盘符 C..H 扫描常见目录结构
+    for drive in ["D:", "C:", "E:", "F:", "G:", "H:"] {
         let base = PathBuf::from(format!("{drive}\\"));
-        if let Some(wegame) = find_entry_ci(&base, "wegameapps") {
-            if let Some(lol_dir) = find_entry_ci(&wegame, "英雄联盟") {
+        for parent_name in ["wegameapps", "tencent games", "program files\\tencent games", "program files (x86)\\tencent games"] {
+            let candidate_parent = if parent_name.contains('\\') {
+                base.join(parent_name)
+            } else if let Some(found) = find_entry_ci(&base, parent_name) {
+                found
+            } else {
+                continue;
+            };
+            if let Some(lol_dir) = find_entry_ci(&candidate_parent, "英雄联盟") {
                 if lol_root_ok(&lol_dir) {
                     return Some(lol_dir.to_string_lossy().to_string());
                 }
+            }
+        }
+        if let Some(lol_dir) = find_entry_ci(&base, "英雄联盟") {
+            if lol_root_ok(&lol_dir) {
+                return Some(lol_dir.to_string_lossy().to_string());
             }
         }
     }
@@ -625,13 +775,23 @@ fn sid3_to_id64(sid3: &str) -> Option<String> {
 // 日志
 /// 日志保留上限（R12：超限截断保留最新）
 const MAX_ENTRIES: usize = 5000;
+/// 滞回截断触发行数（超过此行数再截回 MAX_ENTRIES，避免每写一条就全量读盘重写）
+const TRUNCATE_LINE_THRESHOLD: usize = 5500;
+/// 日志文件字节上限（4 MiB），防止超长明细导致文件无限膨胀
+const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct LogMetrics {
+    initialized: bool,
+    lines: usize,
+    bytes: u64,
+}
 
 /// 全局 AppHandle（spawn 注入一次，此后任意线程的 log() 都能推事件）
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 
-/// 文件写锁：守护线程 / blocking 线程 / async command 可能并发写日志，
-/// 无锁并发的"追加+截断重写"会产生半截行或丢条（回归走查发现）
-static LOG_LOCK: Mutex<()> = Mutex::new(());
+/// 文件写锁 + 内存统计：守护线程 / blocking 线程 / async command 串行追加与滞回截断。
+static LOG_STATE: Mutex<LogMetrics> = Mutex::new(LogMetrics { initialized: false, lines: 0, bytes: 0 });
 
 /// 注入 AppHandle（仅 spawn 调用）
 pub fn set_app(app: tauri::AppHandle) {
@@ -653,32 +813,66 @@ pub fn log(kind: &str, title: &str, detail: &str, ok: bool) {
         detail: detail.to_string(),
         ok,
     };
-    let _lock = LOG_LOCK.lock().unwrap();
-    append_and_truncate(&entry);
+    let mut metrics = lock_unpoison(&LOG_STATE, "LOG_STATE");
+    append_and_truncate_at(&logs_path(), &mut metrics, &entry, MAX_ENTRIES, TRUNCATE_LINE_THRESHOLD, MAX_LOG_BYTES);
     if let Some(app) = APP.get() {
         let _ = app.emit("log-appended", &entry);
     }
 }
 
-/// 追加一行 JSON；随后检查总行数，超限则重写保留最新 MAX_ENTRIES 条
-fn append_and_truncate(entry: &LogEntry) {
-    // 调用方持有 LOG_LOCK，文件变更与事件推送保持同一顺序。
-    let path = logs_path();
+/// 追加一行 JSON，在内存估算超滞回阈值（行数或字节上限）时才全量读回并截断，避免 O(N²) 磁盘放大。
+fn append_and_truncate_at(
+    path: &Path,
+    metrics: &mut LogMetrics,
+    entry: &LogEntry,
+    max_entries: usize,
+    line_threshold: usize,
+    max_bytes: u64,
+) -> bool {
+    if !metrics.initialized {
+        match File::open(path) {
+            Ok(f) => {
+                metrics.bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+                metrics.lines = BufReader::new(f).lines().map_while(Result::ok).count();
+            }
+            Err(_) => {
+                metrics.bytes = 0;
+                metrics.lines = 0;
+            }
+        }
+        metrics.initialized = true;
+    }
+
     if let Ok(line) = serde_json::to_string(entry) {
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(f, "{line}");
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+            if writeln!(f, "{line}").is_ok() {
+                metrics.lines = metrics.lines.saturating_add(1);
+                metrics.bytes = metrics.bytes.saturating_add(line.len() as u64 + 1);
+            }
         }
     }
-    // 读回全部行判断是否截断（文件不存在或读失败则直接结束）
-    let Ok(f) = File::open(&path) else { return };
-    let lines: Vec<String> = BufReader::new(f).lines().map_while(Result::ok).collect();
-    if lines.len() <= MAX_ENTRIES {
-        return;
+
+    if metrics.lines <= line_threshold && metrics.bytes <= max_bytes {
+        return false;
     }
-    // 文件按追加序即时间升序，保留末尾（最新）MAX_ENTRIES 条；先写临时文件再原子替换
-    let keep = &lines[lines.len() - MAX_ENTRIES..];
-    let bytes = keep.join("\n") + "\n";
-    let _ = atomic_write(&path, bytes.as_bytes(), false);
+
+    // 触发滞回截断：读回全部行，先保留最新 max_entries 条，再按字节上限进一步裁剪。
+    let Ok(f) = File::open(path) else { return false };
+    let lines: Vec<String> = BufReader::new(f).lines().map_while(Result::ok).collect();
+    let mut start = lines.len().saturating_sub(max_entries);
+    let mut total_bytes: u64 = lines[start..].iter().map(|l| l.len() as u64 + 1).sum();
+    while total_bytes > max_bytes && start + 1 < lines.len() {
+        total_bytes = total_bytes.saturating_sub(lines[start].len() as u64 + 1);
+        start += 1;
+    }
+    let keep = &lines[start..];
+    let bytes = if keep.is_empty() { String::new() } else { keep.join("\n") + "\n" };
+    if atomic_write(path, bytes.as_bytes(), false).is_ok() {
+        metrics.lines = keep.len();
+        metrics.bytes = bytes.len() as u64;
+        return true;
+    }
+    false
 }
 
 // 日志读取命令位于 commands 模块，按时间降序返回。
@@ -747,6 +941,39 @@ mod log_tests {
         assert_eq!(clear_log_file(&dir.join("missing.jsonl"), "all").unwrap(), 0);
         fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn log_append_uses_hysteresis_line_and_byte_thresholds() {
+        let dir = std::env::temp_dir().join(format!("gameready-logs-hyst-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("logs.jsonl");
+        let mut metrics = LogMetrics::default();
+        let make = |i: i64, detail: &str| LogEntry {
+            ts_ms: i, kind: "lol".into(), title: format!("t{i}"), detail: detail.into(), ok: true,
+        };
+        // 在滞回阈值 (threshold=6, max=4) 内不触发截断重写
+        for i in 1..=6 {
+            assert!(!append_and_truncate_at(&path, &mut metrics, &make(i, "ok"), 4, 6, 64 * 1024));
+        }
+        assert_eq!(metrics.lines, 6);
+        // 第 7 条超出滞回阈值 6，截断回 4 条（保留最新 4..=7）
+        assert!(append_and_truncate_at(&path, &mut metrics, &make(7, "ok"), 4, 6, 64 * 1024));
+        assert_eq!(metrics.lines, 4);
+        let text = fs::read_to_string(&path).unwrap();
+        let kept: Vec<LogEntry> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(kept.iter().map(|e| e.ts_ms).collect::<Vec<_>>(), vec![4, 5, 6, 7]);
+
+        // 超过字节上限时按字节裁剪，仅保留最新可容纳条目
+        let big = "x".repeat(300);
+        assert!(append_and_truncate_at(&path, &mut metrics, &make(8, &big), 100, 200, 450));
+        assert!(metrics.bytes <= 450);
+        let kept2: Vec<LogEntry> = fs::read_to_string(&path).unwrap().lines()
+            .map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(kept2.last().unwrap().ts_ms, 8);
+        assert!(kept2.len() < 5);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 // 进程状态监听
@@ -755,10 +982,49 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// 冷启动无条件推送的轮数（覆盖前端晚加载场景，代价仅几次幂等的重复事件）
 const WARMUP_ROUNDS: u32 = 5;
 
-/// main.rs setup 调用：为 logger 注入 AppHandle 后启动后台监听线程，立即返回
+/// 进程扫描缓存：由 game-watcher 维护，供 get_status 零扫描读取，消除重复 sysinfo 刷新。
+static CACHED_LOL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CACHED_LOL_CLIENT: AtomicBool = AtomicBool::new(false);
+static CACHED_STEAM_RUNNING: AtomicBool = AtomicBool::new(false);
+static WATCHER_READY: AtomicBool = AtomicBool::new(false);
+
+/// deleted_accounts 清理脏标志：启动、删号、改 Steam 路径或 Steam 刚退出时置位，清理完毕清零，避免 Steam 停止期间每 2 秒空转读盘。
+static DELETED_ACCOUNTS_DIRTY: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn mark_deleted_accounts_dirty() {
+    DELETED_ACCOUNTS_DIRTY.store(true, Ordering::Release);
+}
+
+fn update_process_cache(lol: bool, lol_client: bool, steam: bool) {
+    CACHED_LOL_ACTIVE.store(lol, Ordering::Release);
+    CACHED_LOL_CLIENT.store(lol_client, Ordering::Release);
+    CACHED_STEAM_RUNNING.store(steam, Ordering::Release);
+    WATCHER_READY.store(true, Ordering::Release);
+}
+
+fn cached_process_states() -> (bool, bool, bool) {
+    if !WATCHER_READY.load(Ordering::Acquire) {
+        let mut sys = System::new_with_specifics(
+            RefreshKind::new().with_processes(ProcessRefreshKind::new()),
+        );
+        sys.refresh_processes_specifics(ProcessRefreshKind::new());
+        let (lol, lol_client, steam) = scan(&sys);
+        update_process_cache(lol, lol_client, steam);
+        return (lol, lol_client, steam);
+    }
+    (
+        CACHED_LOL_ACTIVE.load(Ordering::Acquire),
+        CACHED_LOL_CLIENT.load(Ordering::Acquire),
+        CACHED_STEAM_RUNNING.load(Ordering::Acquire),
+    )
+}
+
+/// main.rs setup 调用：为 logger 注入 AppHandle 并同步预热一次进程缓存后启动后台监听线程，立即返回
 pub fn spawn(app: tauri::AppHandle) {
     // log 的合同签名无 app 参数，在此注入一次全局句柄供其推 "log-appended"
     set_app(app.clone());
+    // 启动先扫描一次初始化缓存，确保前端首次 get_status 命中原子缓存
+    let _ = cached_process_states();
     // 线程创建失败仅意味着绿点不可用，不影响主功能，静默降级
     let _ = thread::Builder::new()
         .name("game-watcher".to_string())
@@ -777,13 +1043,33 @@ fn run(app: tauri::AppHandle) {
     loop {
         sys.refresh_processes_specifics(ProcessRefreshKind::new());
         let (lol, lol_client, steam) = scan(&sys);
-        if !steam {
-            if let Ok(_steam_op) = STEAM_OP.try_lock() {
-                if let Ok(root) = steam_root_or_err() {
-                    let error = steam_cleanup::clean_when_stopped(&root, &creds_path(), is_steam_running).err();
-                    if error != cleanup_error {
-                        if let Some(error) = &error { log("acct", "清理已删除账号缓存未完成", error, false); }
-                        cleanup_error = error;
+        update_process_cache(lol, lol_client, steam);
+        let steam_just_stopped = last.as_ref().is_some_and(|old| old.2 && !steam);
+        if steam_just_stopped {
+            mark_deleted_accounts_dirty();
+        }
+        if !steam && DELETED_ACCOUNTS_DIRTY.load(Ordering::Acquire) {
+            if let Ok(_steam_op) = try_lock_unpoison(&STEAM_OP, "STEAM_OP", "busy") {
+                match steam_root_or_err() {
+                    Ok(root) => {
+                        match steam_cleanup::clean_when_stopped(&root, &creds_path(), is_steam_running) {
+                            Ok(true) => {
+                                DELETED_ACCOUNTS_DIRTY.store(false, Ordering::Release);
+                                cleanup_error = None;
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                let err = Some(error);
+                                if err != cleanup_error {
+                                    if let Some(msg) = &err { log("acct", "清理已删除账号缓存未完成", msg, false); }
+                                    cleanup_error = err;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // 未配置有效 Steam 路径时暂停轮询，等 set_paths 更新路径时再重新置位。
+                        DELETED_ACCOUNTS_DIRTY.store(false, Ordering::Release);
                     }
                 }
             }
@@ -891,7 +1177,16 @@ pub fn write_all(root: &Path, scope: PackScope, sid3: Option<&str>) -> Vec<Cover
                 Ok(bytes) => Cow::Owned(bytes),
                 Err(e) => { r.ok = false; r.err = Some(e); out.push(r); continue; },
             }
-        } else { Cow::Borrowed(f.bytes) };
+        } else {
+            // LOL 守护差异化跳过写盘：目标文件内容与 2000-01-01 时间戳均一致时跳过重写，大幅降低磁盘写放大与安全软件冲突。
+            if let Ok(expected_secs) = stamp_2000_secs() {
+                if lol_file_matches(&target, f.bytes, expected_secs) {
+                    out.push(r);
+                    continue;
+                }
+            }
+            Cow::Borrowed(f.bytes)
+        };
 
         // 父目录不存在则创建（userdata\{SID3}\config 等深层目录）
         if let Some(parent) = target.parent() {
@@ -946,16 +1241,42 @@ fn write_roaming_config(target: &Path, content: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// 把目标文件的创建/修改/访问时间统一设为本地 2000-01-01 00:00:00。
-fn set_stamp_2000(path: &Path) -> Result<(), String> {
+/// 本地时区 2000-01-01 00:00:00 对应的 UTC Unix 秒。
+fn stamp_2000_secs() -> Result<i64, String> {
     use chrono::TimeZone;
-    // 本地时区 2000-01-01 00:00:00 对应的 UTC Unix 秒。
-    let secs = chrono::Local
+    chrono::Local
         .with_ymd_and_hms(2000, 1, 1, 0, 0, 0)
         .single()
-        .ok_or_else(|| "本地时间 2000-01-01 00:00:00 换算失败".to_string())?
-        .timestamp();
+        .ok_or_else(|| "本地时间 2000-01-01 00:00:00 换算失败".to_string())
+        .map(|dt| dt.timestamp())
+}
 
+/// 判断 LOL 目标文件是否已与期望内容及 2000-01-01 修改时间完全一致。
+fn lol_file_matches(target: &Path, expected: &[u8], expected_secs: i64) -> bool {
+    let Ok(meta) = fs::metadata(target) else { return false };
+    if meta.len() != expected.len() as u64 {
+        return false;
+    }
+    let Ok(modified) = meta.modified() else { return false };
+    let Ok(mod_secs) = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()) else {
+        return false;
+    };
+    if mod_secs != expected_secs as u64 {
+        return false;
+    }
+    if let Ok(created) = meta.created() {
+        if let Ok(cr_secs) = created.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()) {
+            if cr_secs != expected_secs as u64 {
+                return false;
+            }
+        }
+    }
+    fs::read(target).is_ok_and(|bytes| bytes == expected)
+}
+
+/// 把目标文件的创建/修改/访问时间统一设为本地 2000-01-01 00:00:00。
+fn set_stamp_2000(path: &Path) -> Result<(), String> {
+    let secs = stamp_2000_secs()?;
     // SetFileTime sets creation, access and modification time in one call.
     unsafe { set_create_time(path, secs) }
 }
@@ -1082,6 +1403,7 @@ fn cover_locked(include_global: bool, app: AppHandle, generation: u64) -> Result
 struct GuardHandle {
     stop_flag: Arc<AtomicBool>,
     thread: JoinHandle<()>,
+    done_rx: Receiver<()>,
     /// 守护启动时刻（Unix 毫秒），stop 时计算 elapsed_ms
     start_ms: u64,
     /// 累计覆盖轮次（与线程共享）
@@ -1089,12 +1411,23 @@ struct GuardHandle {
 }
 
 static GUARD: OnceLock<Mutex<Option<GuardHandle>>> = OnceLock::new();
+/// LOL 路径变更原子版本号：仅在 set_paths 更新有效 lol_root 时递增，避免守护每秒轮询读 settings.json。
+static LOL_ROOT_VERSION: AtomicU64 = AtomicU64::new(0);
 
 /// 守护统计（"guard-stats" 事件 payload / stop 返回值）
 #[derive(Serialize, Clone)]
 pub struct GuardSummary {
     pub count: u64,
     pub elapsed_ms: u64,
+}
+
+struct GuardExitSignal(Option<Sender<()>>);
+impl Drop for GuardExitSignal {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
 }
 
 /// 守护主循环（独立线程内运行）
@@ -1104,22 +1437,26 @@ fn run_loop(
     start_ms: u64,
     stop_flag: Arc<AtomicBool>,
     count: Arc<AtomicU64>,
+    done_tx: Sender<()>,
 ) {
+    let _exit_signal = GuardExitSignal(Some(done_tx));
     let mut fail_streak: u32 = 0; // 连续"全部文件失败"的轮数
     let mut last_emit: Option<Instant> = None;
     let mut current_root = lol_root;          // 热更：路径模态改目录后守护跟着切
-    let mut last_root_check = Instant::now();
+    let mut seen_version = LOL_ROOT_VERSION.load(Ordering::Acquire);
 
     loop {
         if stop_flag.load(Ordering::SeqCst) {
-            break; // 正常停止路径，结束日志由 stop() 写
+            break; // 正常停止路径，结束日志由 stop()/graceful_shutdown() 写
         }
 
-        // 每秒重读设置：LOL 根目录被修改则切换覆盖目标（写盘仍保持 200ms 节奏）
-        if last_root_check.elapsed() >= Duration::from_secs(1) {
-            last_root_check = Instant::now();
+        // 仅在路径版本号变化时重读 settings 并校验有效性，避免无变化时每秒读盘或切换到无效目录。
+        let current_version = LOL_ROOT_VERSION.load(Ordering::Acquire);
+        if current_version != seen_version {
+            seen_version = current_version;
             if let Some(nr) = load_settings().lol_root {
-                if !nr.trim().is_empty() && nr != current_root {
+                let nr = nr.trim().to_string();
+                if !nr.is_empty() && nr != current_root && validate_roots(&nr, "").lol {
                     current_root = nr;
                 }
             }
@@ -1157,7 +1494,7 @@ fn run_loop(
             // 清空全局句柄，允许再次 start。不 join 自己（线程即将退出，
             // JoinHandle 随 GuardHandle drop 即 detach，无泄漏风险）。
             if let Some(m) = GUARD.get() {
-                let mut g = m.lock().unwrap();
+                let mut g = lock_unpoison(m, "GUARD");
                 if g.as_ref().is_some_and(|h| Arc::ptr_eq(&h.stop_flag, &stop_flag)) {
                     g.take();
                     set_guard_running(false);
@@ -1247,7 +1584,7 @@ fn merge_login_times(path: &Path, accounts: &mut [SteamAccount]) -> Result<(), S
 }
 
 fn persist_confirmed_login(account: &SteamAccount) {
-    let _times_op = LOGIN_TIMES_OP.lock().unwrap();
+    let _times_op = lock_unpoison(&LOGIN_TIMES_OP, "LOGIN_TIMES_OP");
     if let Err(error) = account_store::merge_account_profiles(&login_times_path(), &[account.clone()]) {
         log("acct", "保存最近登录时间失败", &error, false);
     }
@@ -1338,7 +1675,7 @@ fn session_account(root: &str, sid64: &str, history: &[RawAccount]) -> Result<Op
 #[cfg(test)]
 fn accounts_for_root(root: &str) -> Result<Vec<SteamAccount>, String> {
     // 与删除后的 VDF 写入/时间清理共用锁，避免旧列表回写已删除账号的时间。
-    let _times_op = LOGIN_TIMES_OP.lock().unwrap();
+    let _times_op = lock_unpoison(&LOGIN_TIMES_OP, "LOGIN_TIMES_OP");
     accounts_for_root_with_login_times(root, &login_times_path())
 }
 
@@ -1381,7 +1718,7 @@ fn local_accounts_for_root(root: &str) -> Result<Vec<SteamAccount>, String> {
 }
 
 fn portable_accounts() -> Result<Vec<SteamAccount>, String> {
-    let _times_op = LOGIN_TIMES_OP.lock().unwrap();
+    let _times_op = lock_unpoison(&LOGIN_TIMES_OP, "LOGIN_TIMES_OP");
     portable_accounts_at(steam_root_or_err().ok().as_deref(), &creds_path())
 }
 
@@ -1531,6 +1868,7 @@ pub fn wait_steam_exit(timeout_secs: u32) -> bool {
 /// 优雅退出 Steam，8 秒未退则强杀；仍未退出时返回错误。
 fn kill_and_wait() -> Result<(), String> {
     if !is_steam_running() {
+        CACHED_STEAM_RUNNING.store(false, Ordering::Release);
         return Ok(());
     }
     // ① 官方优雅关闭
@@ -1543,11 +1881,13 @@ fn kill_and_wait() -> Result<(), String> {
             .spawn();
     }
     if wait_steam_exit(8) {
+        CACHED_STEAM_RUNNING.store(false, Ordering::Release);
         return Ok(());
     }
     // ② 兜底强杀
     kill_steam_if_running();
     if wait_steam_exit(10) {
+        CACHED_STEAM_RUNNING.store(false, Ordering::Release);
         Ok(())
     } else {
         Err("Steam 未能在 10 秒内完全退出，请手动退出后重试".to_string())
@@ -1566,7 +1906,9 @@ pub fn launch_steam(root: &str, args: &[&str]) -> Result<(), String> {
         .current_dir(root)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map(|_| ())
+        .map(|_| {
+            CACHED_STEAM_RUNNING.store(true, Ordering::Release);
+        })
         .map_err(|e| format!("启动 steam.exe 失败: {e}"))
 }
 
@@ -1593,17 +1935,16 @@ fn read_creds(path: &Path) -> Result<std::collections::BTreeMap<String, String>,
     account_store::read_credentials(path)
 }
 
-/// 键 = 账号名（登录发起前即已知，无需等 vdf 出现 sid64）
+/// 键 = 账号名（登录发起前即已知，无需等 vdf 出现 sid64）；单次原子写盘避免半失败破坏旧态。
 pub fn save_cred_by_name(account: &str, password: &str) -> Result<(), String> {
-    backup::login_attempt_started(account).map_err(|e| e.message)?;
-    account_store::set_credential(&creds_path(), account, password)?;
-    backup::credentials_changed().map_err(|e| e.message)
+    backup::save_credential_atomic(account, password, None)
+        .map(|_| ())
+        .map_err(|e| e.message)
 }
 
+#[allow(dead_code)]
 pub fn remove_cred_by_name(account: &str) -> Result<(), String> {
-    backup::login_attempt_started(account).map_err(|e| e.message)?;
-    account_store::remove_credential(&creds_path(), account)?;
-    backup::credentials_changed().map_err(|e| e.message)
+    backup::remove_credential_atomic(account).map_err(|e| e.message)
 }
 
 fn get_cred(account: &str) -> Option<String> {
@@ -1642,7 +1983,7 @@ pub struct SteamProgress {
 static STEAM_PROGRESS: Mutex<Option<SteamProgress>> = Mutex::new(None);
 
 fn steam_progress(app: &AppHandle, generation: u64, phase: &str, message: &str, sid64: Option<&str>) {
-    let name = STEAM_PROGRESS.lock().unwrap().as_ref()
+    let name = lock_unpoison(&STEAM_PROGRESS, "STEAM_PROGRESS").as_ref()
         .filter(|progress| progress.generation == generation).and_then(|progress| progress.account_name.clone());
     steam_progress_named(app, generation, phase, message, sid64, name.as_deref());
 }
@@ -1651,7 +1992,7 @@ fn steam_progress_named(app: &AppHandle, generation: u64, phase: &str, message: 
     if STEAM_GENERATION.load(Ordering::SeqCst) != generation { return; }
     let progress = SteamProgress { generation, phase: phase.into(), message: message.into(), sid64: sid64.map(str::to_string),
         account_name: name.filter(|name| !name.is_empty()).map(str::to_string) };
-    *STEAM_PROGRESS.lock().unwrap() = Some(progress.clone());
+    *lock_unpoison(&STEAM_PROGRESS, "STEAM_PROGRESS") = Some(progress.clone());
     let _ = app.emit("steam-operation", progress);
 }
 
@@ -1755,7 +2096,7 @@ impl LoginAttempt {
 
 /// 停止→应用已知账号配置→启动严格串行；启动后立即交还界面并在后台确认。
 fn start_login(sid64: Option<String>, account: String, password: Option<String>, app: AppHandle) -> Result<LoginResult, String> {
-    let _steam_op = STEAM_OP.try_lock().map_err(|_| "Steam 正在应用操作，请稍候重试")?;
+    let _steam_op = try_lock_unpoison(&STEAM_OP, "STEAM_OP", "Steam 正在应用操作，请稍候重试")?;
     let generation = STEAM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     steam_progress_named(&app, generation, "starting", "正在准备 Steam 登录", sid64.as_deref(), Some(account.trim()));
     let result = (|| {
@@ -1844,16 +2185,35 @@ fn pending_login_matches(expected_generation: u64, generation: u64, password: Op
     expected_generation == generation && password.is_none_or(|password| saved == Some(password))
 }
 
+const STEAM_LAUNCH_GRACE: Duration = Duration::from_secs(10);
+const STEAM_EXIT_CONFIRM: Duration = Duration::from_secs(3);
+
+/// 启动宽限期后，若连续检测到 steam.exe 退出满 3 秒则提前结束等待（避开 Steam 自更新短暂重启）。
+fn steam_exited_during_wait(
+    stage_elapsed: Duration,
+    steam_running: bool,
+    missing_since: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if stage_elapsed < STEAM_LAUNCH_GRACE || steam_running {
+        *missing_since = None;
+        return false;
+    }
+    let since = *missing_since.get_or_insert(now);
+    now.saturating_duration_since(since) >= STEAM_EXIT_CONFIRM
+}
+
 fn watch_login(mut attempt: LoginAttempt, app: AppHandle) -> Result<(), String> {
     thread::Builder::new().name("steam-login-confirm".into()).spawn(move || {
         let mut stage_started = Instant::now();
         let mut deadline = stage_started + Duration::from_secs(600);
+        let mut missing_since: Option<Instant> = None;
         let outcome = (|| -> Result<Option<SteamAccount>, String> {
             loop {
                 if STEAM_GENERATION.load(Ordering::SeqCst) != attempt.generation { return Ok(None); }
                 if !attempt.current() { return Err("登录期间密码或路径已改变，本次确认已停止，请重新登录".into()); }
                 if attempt.confirmed()?.is_some() {
-                    if let Ok(_steam_op) = STEAM_OP.try_lock() {
+                    if let Ok(_steam_op) = try_lock_unpoison(&STEAM_OP, "STEAM_OP", "busy") {
                         if STEAM_GENERATION.load(Ordering::SeqCst) != attempt.generation { return Ok(None); }
                         if !attempt.current() { return Err("登录期间密码或路径已改变，本次确认已停止，请重新登录".into()); }
                         // 取得锁后再次确认，避免外部 Steam 切号使第一次观察过时。
@@ -1889,9 +2249,20 @@ fn watch_login(mut attempt: LoginAttempt, app: AppHandle) -> Result<(), String> 
                             launched.map_err(|error| format!("配置已写入，但 Steam 启动失败：{error}"))?;
                             stage_started = Instant::now();
                             deadline = stage_started + Duration::from_secs(600);
+                            missing_since = None;
                             let pending = attempt.pending();
                             steam_progress(&app, attempt.generation, "waiting", &pending.message, attempt.sid64.as_deref());
                         }
+                    }
+                }
+                if stage_started.elapsed() >= STEAM_LAUNCH_GRACE {
+                    let running = is_steam_running();
+                    if steam_exited_during_wait(stage_started.elapsed(), running, &mut missing_since, Instant::now()) {
+                        return Err(if attempt.restoring {
+                            "配置已写入，但检测到 Steam 已退出，请重新打开 Steam 检查登录状态".into()
+                        } else {
+                            "检测到 Steam 已退出，本次登录确认已结束；如需继续请重新登录".into()
+                        });
                     }
                 }
                 if Instant::now() >= deadline {
@@ -1965,9 +2336,7 @@ struct SteamDeletionRuntime;
 impl steam_cleanup::Runtime for SteamDeletionRuntime {
     fn running(&self) -> bool { is_steam_running() }
     fn stop(&mut self) -> Result<(), String> {
-        kill_steam_if_running();
-        if wait_steam_exit(10) { Ok(()) }
-        else { Err("Steam 未能在 10 秒内完全退出，请手动退出后再删除账号".into()) }
+        kill_and_wait()
     }
     fn restart(&mut self, root: &str, account: &str) -> Result<(), String> {
         registry_set_autologin_user(account)?;
@@ -1996,7 +2365,7 @@ fn delete_locked(sid64: &str, name: Option<&str>, app: &AppHandle) -> Result<Str
     let selected = select_portable_account(&portable_accounts()?, sid64, name)?;
     let root = steam_root_or_err().ok();
     let active = root.as_deref().and_then(active_steam_sid3).and_then(|sid| sid3_to_id64(&sid));
-    let pending = STEAM_PROGRESS.lock().unwrap().clone();
+    let pending = lock_unpoison(&STEAM_PROGRESS, "STEAM_PROGRESS").clone();
     let current_session = deletion_targets_session(&selected, active.as_deref(), pending.as_ref());
     if current_session || deletion_targets_pending_login(&selected, pending.as_ref()) {
         let generation = STEAM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2331,16 +2700,25 @@ impl GuideApp {
         }
     }
 
+    /// 基于 %SystemRoot%\Fonts 构造系统中文字体候选列表（兼容非 C 盘系统安装）。
+    fn cjk_font_candidates() -> Vec<PathBuf> {
+        let sys_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let fonts = sys_root.join("Fonts");
+        vec![
+            fonts.join("msyh.ttc"),   // 微软雅黑（Win7+，index 0 为常规体）
+            fonts.join("simhei.ttf"), // 黑体
+            fonts.join("simsun.ttc"), // 宋体
+        ]
+    }
+
     /// 加载系统中文字体（微软雅黑 -> 黑体 -> 宋体 依次尝试），
     /// 追加到各字体族末尾作为回退：拉丁字符仍用默认字体，中文回落到系统中文字体。
     fn setup_cjk_fonts(ctx: &egui::Context) {
-        let candidates = [
-            r"C:\Windows\Fonts\msyh.ttc",   // 微软雅黑（Win7+，index 0 为常规体）
-            r"C:\Windows\Fonts\simhei.ttf", // 黑体
-            r"C:\Windows\Fonts\simsun.ttc", // 宋体
-        ];
-        for path in candidates {
-            let Ok(bytes) = std::fs::read(path) else {
+        for path in Self::cjk_font_candidates() {
+            let Ok(bytes) = std::fs::read(&path) else {
                 continue;
             };
             let mut fonts = egui::FontDefinitions::default();
@@ -2580,10 +2958,18 @@ mod commands {
     use super::*;
 
 #[tauri::command]
-pub fn backup_get() -> Result<backup::Snapshot, backup::Error> { backup::get() }
+pub async fn backup_get() -> Result<backup::Snapshot, backup::Error> {
+    tauri::async_runtime::spawn_blocking(backup::get)
+        .await
+        .map_err(|_| backup::error("local_error", "读取备份状态任务异常结束", false))?
+}
 
 #[tauri::command]
-pub fn backup_save(config: backup::Config) -> Result<backup::Snapshot, backup::Error> { backup::save(config) }
+pub async fn backup_save(config: backup::Config) -> Result<backup::Snapshot, backup::Error> {
+    tauri::async_runtime::spawn_blocking(move || backup::save(config))
+        .await
+        .map_err(|_| backup::error("local_error", "保存备份配置任务异常结束", false))?
+}
 
 #[tauri::command]
 pub async fn backup_test(config: backup::Config) -> Result<backup::TestReport, backup::Error> { backup::test(config).await }
@@ -2594,20 +2980,21 @@ pub async fn backup_sync(account: Option<String>) -> Result<backup::Snapshot, ba
 }
 
 #[tauri::command]
-pub fn backup_save_password(account: String, password: String) -> Result<backup::Snapshot, backup::Error> {
-    backup::save_password(&account, &password)
+pub async fn backup_save_password(account: String, password: String) -> Result<backup::Snapshot, backup::Error> {
+    tauri::async_runtime::spawn_blocking(move || backup::save_password(&account, &password))
+        .await
+        .map_err(|_| backup::error("local_error", "补充账号密码任务异常结束", false))?
 }
 
-#[tauri::command]
-pub fn get_status() -> AppStatus {
+fn build_status() -> AppStatus {
     let s = load_settings();
     let lol_root = s.lol_root.clone().unwrap_or_default();
     let steam_root = s.steam_root.clone().unwrap_or_default();
-    let steam_running = is_steam_running();
+    let (_lol, lol_client_running, steam_running) = cached_process_states();
     AppStatus {
         paths_valid: validate_roots(&lol_root, &steam_root),
         lol_guard_on: GUARD_RUNNING.load(Ordering::Relaxed),
-        lol_client_running: lol_tools::is_lol_client_running(),
+        lol_client_running,
         global_cover_on: s.global_cover_on,
         steam_running,
         current_steam_id64: if steam_running {
@@ -2615,10 +3002,17 @@ pub fn get_status() -> AppStatus {
         } else {
             None
         },
-        steam_operation: STEAM_PROGRESS.lock().unwrap().clone(),
+        steam_operation: lock_unpoison(&STEAM_PROGRESS, "STEAM_PROGRESS").clone(),
         lol_root,
         steam_root,
     }
+}
+
+#[tauri::command]
+pub async fn get_status() -> AppStatus {
+    tauri::async_runtime::spawn_blocking(build_status)
+        .await
+        .unwrap_or_else(|_| build_status())
 }
 
 #[cfg(test)]
@@ -3363,124 +3757,239 @@ mod regression_tests {
         assert!(!login_observed(&account, None, "player", 100));
         assert!(!login_observed(&account, Some(&account.steam_id64), "other", 100));
     }
-}
 
-#[tauri::command]
-pub fn set_paths(lol_root: String, steam_root: String) -> Result<AppStatus, String> {
-    let _steam_op = STEAM_OP.try_lock().map_err(|_| "Steam 正在应用操作，请稍候再修改路径")?;
-    let _settings = SETTINGS_OP.lock().unwrap();
-    let lol = lol_root.trim().to_string();
-    let steam = steam_root.trim().to_string();
-    let valid = validate_roots(&lol, &steam);
-    if !valid.lol && !valid.steam {
-        return Err(format!(
-            "两个路径下均未找到 LeagueClient.exe / steam.exe（LOL：{lol}，Steam：{steam}），请重新选择"
-        ));
-    }
-    let mut s = checked_settings()?;
-    // 只保存各自校验有效的项：无效路径不落盘（避免重启后路径条指向无效目录、
-    // 覆盖/守护在错误根目录下 create_dir_all 长出垃圾文件树）
-    if !lol.is_empty() && valid.lol {
-        s.lol_root = Some(lol);
-    }
-    let root_changed = !steam.is_empty() && valid.steam && s.steam_root.as_deref() != Some(steam.as_str());
-    if !steam.is_empty() && valid.steam { s.steam_root = Some(steam); }
-    save_settings(&s)?;
-    if root_changed {
-        let generation = STEAM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-        *STEAM_PROGRESS.lock().unwrap() = Some(SteamProgress { generation, phase: "idle".into(),
-            message: "Steam 路径已更新，上次登录确认已取消".into(), sid64: None, account_name: None });
-    }
-    let mut status = get_status();
-    status.paths_valid = valid;
-    Ok(status)
-}
+    #[test]
+    fn lol_guard_skips_disk_writes_when_content_and_timestamp_match() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let dir = std::env::temp_dir().join(format!("gameready-lol-skip-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        // 首次全量写入 5 个文件并设 2000-01-01 时间戳
+        let first = write_all(&dir, PackScope::Lol, None);
+        assert_eq!(first.len(), 5);
+        assert!(first.iter().all(|r| r.ok && r.err.is_none()));
 
-#[tauri::command]
-pub fn get_settings() -> Result<Settings, String> {
-    checked_settings()
-}
+        // 以仅允许共享读的模式锁住全部 5 个目标文件（若尝试 rename 覆盖将必然失败）
+        let guards: Vec<_> = FILES.iter().filter(|p| p.scope == PackScope::Lol).map(|p| {
+            OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(dir.join(p.rel)).unwrap()
+        }).collect();
+        // 内容与时间戳均一致 -> 全部差异跳过，零写盘，且全部 ok
+        let skipped = write_all(&dir, PackScope::Lol, None);
+        assert_eq!(skipped.len(), 5);
+        assert!(skipped.iter().all(|r| r.ok && r.err.is_none()));
+        drop(guards);
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn set_settings(mut settings: Settings, app: tauri::AppHandle) -> Result<(), String> {
-    let _settings = SETTINGS_OP.lock().unwrap();
-    let cur = checked_settings()?;
-    if !matches!(settings.close_behavior.as_str(), "tray" | "exit") {
-        return Err("关闭行为必须为 tray 或 exit".into());
-    }
-    if settings.accent.len() != 7 || !settings.accent.starts_with('#') || !settings.accent[1..].bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err("强调色必须为 #RRGGBB".into());
-    }
-    settings.lol_root = cur.lol_root.clone();
-    settings.steam_root = cur.steam_root.clone();
+        // 篡改其中一个文件的时间戳后，能够检测到差异并重新落盘修正回 2000-01-01
+        let sample = dir.join(FILES.iter().find(|p| p.scope == PackScope::Lol).unwrap().rel);
+        let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        File::options().write(true).open(&sample).unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+        assert!(!lol_file_matches(&sample, FILES.iter().find(|p| p.scope == PackScope::Lol).unwrap().bytes, stamp_2000_secs().unwrap()));
+        let fixed = write_all(&dir, PackScope::Lol, None);
+        assert!(fixed.iter().all(|r| r.ok && r.err.is_none()));
+        assert!(lol_file_matches(&sample, FILES.iter().find(|p| p.scope == PackScope::Lol).unwrap().bytes, stamp_2000_secs().unwrap()));
 
-    // 开机自启：同步到系统启动项
-    #[cfg(target_os = "windows")]
-    {
-        use tauri_plugin_autostart::ManagerExt;
-        let auto = app.autolaunch();   // 插件 v2 API 名为 autolaunch（v3 计划改名 autostart）
-        let want = settings.autostart;
-        let is_enabled = auto.is_enabled().unwrap_or(false);
-        let r = if want && !is_enabled {
-            auto.enable()
-        } else if !want && is_enabled {
-            auto.disable()
-        } else {
-            Ok(())
-        };
-        if let Err(e) = r {
-            return Err(format!("设置开机自启动失败：{e}"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn steam_wait_detects_sustained_exit_after_grace_and_ignores_brief_restart() {
+        let base = Instant::now();
+        let mut missing = None;
+        // 启动 10 秒宽限期内不提前判退出
+        assert!(!steam_exited_during_wait(Duration::from_secs(5), false, &mut missing, base));
+        assert!(missing.is_none());
+        // 宽限期后首次检测到退出记录起点，未满 3 秒不终止
+        assert!(!steam_exited_during_wait(Duration::from_secs(11), false, &mut missing, base));
+        assert!(missing.is_some());
+        // 中途 Steam 短暂重启重新出现 -> 重置计时
+        assert!(!steam_exited_during_wait(Duration::from_secs(12), true, &mut missing, base + Duration::from_secs(1)));
+        assert!(missing.is_none());
+        // 再次退出并持续满 3 秒 -> 提前终止等待
+        assert!(!steam_exited_during_wait(Duration::from_secs(13), false, &mut missing, base + Duration::from_secs(2)));
+        assert!(steam_exited_during_wait(Duration::from_secs(16), false, &mut missing, base + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn unpoison_lock_helpers_recover_poisoned_mutex_and_report_would_block() {
+        let mutex = Arc::new(Mutex::new(42u32));
+        // 先验证 WouldBlock 报忙
+        {
+            let _held = lock_unpoison(&mutex, "test");
+            let err = try_lock_unpoison(&mutex, "test", "正在忙碌").unwrap_err();
+            assert_eq!(err, "正在忙碌");
         }
+        // 制造 poison 后，lock_unpoison 与 try_lock_unpoison 均能安全恢复
+        let cloned = mutex.clone();
+        let _ = thread::spawn(move || {
+            let mut g = cloned.lock().unwrap();
+            *g = 99;
+            panic!("fixture poison");
+        }).join();
+        assert_eq!(*lock_unpoison(&mutex, "test"), 99);
+        assert_eq!(*try_lock_unpoison(&mutex, "test", "busy").unwrap(), 99);
     }
-    if let Err(e) = save_settings(&settings) {
-        use tauri_plugin_autostart::ManagerExt;
-        let auto = app.autolaunch();
-        let _ = if cur.autostart { auto.enable() } else { auto.disable() };
-        return Err(e);
+
+    #[test]
+    fn lol_candidate_normalization_and_system_fonts_path() {
+        let dir = std::env::temp_dir().join(format!("gameready-lol-detect-{}", uuid::Uuid::new_v4()));
+        let lc = dir.join("LeagueClient");
+        fs::create_dir_all(&lc).unwrap();
+        let exe = lc.join("LeagueClient.exe");
+        fs::write(&exe, b"fixture").unwrap();
+        assert_eq!(normalize_lol_candidate(&lc.to_string_lossy()).as_deref(), Some(dir.to_string_lossy().as_ref()));
+        assert_eq!(normalize_lol_candidate(&exe.to_string_lossy()).as_deref(), Some(dir.to_string_lossy().as_ref()));
+        let fonts = GuideApp::cjk_font_candidates();
+        assert_eq!(fonts.len(), 3);
+        assert!(fonts[0].ends_with("msyh.ttc"));
+        fs::remove_dir_all(&dir).unwrap();
     }
-    Ok(())
 }
 
 #[tauri::command]
-pub fn open_data_dir() -> Result<(), String> {
-    let dir = data_dir();
-    std::process::Command::new("explorer")
-        .arg(&dir)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("打开数据目录失败：{e}"))
+pub async fn set_paths(lol_root: String, steam_root: String) -> Result<AppStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _steam_op = try_lock_unpoison(&STEAM_OP, "STEAM_OP", "Steam 正在应用操作，请稍候再修改路径")?;
+        let _settings = lock_unpoison(&SETTINGS_OP, "SETTINGS_OP");
+        let lol = lol_root.trim().to_string();
+        let steam = steam_root.trim().to_string();
+        let valid = validate_roots(&lol, &steam);
+        if !valid.lol && !valid.steam {
+            return Err(format!(
+                "两个路径下均未找到 LeagueClient.exe / steam.exe（LOL：{lol}，Steam：{steam}），请重新选择"
+            ));
+        }
+        let mut s = checked_settings()?;
+        // 只保存各自校验有效的项：无效路径不落盘（避免重启后路径条指向无效目录、
+        // 覆盖/守护在错误根目录下 create_dir_all 长出垃圾文件树）
+        let lol_changed = !lol.is_empty() && valid.lol && s.lol_root.as_deref() != Some(lol.as_str());
+        if !lol.is_empty() && valid.lol {
+            s.lol_root = Some(lol);
+        }
+        let root_changed = !steam.is_empty() && valid.steam && s.steam_root.as_deref() != Some(steam.as_str());
+        if !steam.is_empty() && valid.steam { s.steam_root = Some(steam); }
+        save_settings(&s)?;
+        if lol_changed {
+            LOL_ROOT_VERSION.fetch_add(1, Ordering::Release);
+        }
+        if root_changed {
+            mark_deleted_accounts_dirty();
+            let generation = STEAM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+            *lock_unpoison(&STEAM_PROGRESS, "STEAM_PROGRESS") = Some(SteamProgress { generation, phase: "idle".into(),
+                message: "Steam 路径已更新，上次登录确认已取消".into(), sid64: None, account_name: None });
+        }
+        let mut status = build_status();
+        status.paths_valid = valid;
+        Ok(status)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_settings() -> Result<Settings, String> {
+    tauri::async_runtime::spawn_blocking(checked_settings)
+        .await
+        .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn list_logs(filter: String) -> Vec<LogEntry> {
-    let _lock = LOG_LOCK.lock().unwrap();
-    let mut out: Vec<LogEntry> = Vec::new();
-    if let Ok(f) = File::open(logs_path()) {
-        for line in BufReader::new(f).lines().map_while(Result::ok) {
-            // 单行损坏（如断电截断）跳过，不影响其余条目
-            if let Ok(e) = serde_json::from_str::<LogEntry>(&line) {
-                if log_filter_matches(&filter, &e.kind) {
-                    out.push(e);
+pub async fn set_settings(mut settings: Settings, app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _settings = lock_unpoison(&SETTINGS_OP, "SETTINGS_OP");
+        let cur = checked_settings()?;
+        if !matches!(settings.close_behavior.as_str(), "tray" | "exit") {
+            return Err("关闭行为必须为 tray 或 exit".into());
+        }
+        if settings.accent.len() != 7 || !settings.accent.starts_with('#') || !settings.accent[1..].bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("强调色必须为 #RRGGBB".into());
+        }
+        settings.lol_root = cur.lol_root.clone();
+        settings.steam_root = cur.steam_root.clone();
+
+        // 开机自启：同步到系统启动项
+        #[cfg(target_os = "windows")]
+        {
+            use tauri_plugin_autostart::ManagerExt;
+            let auto = app.autolaunch();   // 插件 v2 API 名为 autolaunch（v3 计划改名 autostart）
+            let want = settings.autostart;
+            let is_enabled = auto.is_enabled().unwrap_or(false);
+            let r = if want && !is_enabled {
+                auto.enable()
+            } else if !want && is_enabled {
+                auto.disable()
+            } else {
+                Ok(())
+            };
+            if let Err(e) = r {
+                return Err(format!("设置开机自启动失败：{e}"));
+            }
+        }
+        if let Err(e) = save_settings(&settings) {
+            use tauri_plugin_autostart::ManagerExt;
+            let auto = app.autolaunch();
+            let _ = if cur.autostart { auto.enable() } else { auto.disable() };
+            return Err(e);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn open_data_dir() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let dir = data_dir();
+        std::process::Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打开数据目录失败：{e}"))
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_logs(filter: String) -> Vec<LogEntry> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = lock_unpoison(&LOG_STATE, "LOG_STATE");
+        let mut out: Vec<LogEntry> = Vec::new();
+        if let Ok(f) = File::open(logs_path()) {
+            for line in BufReader::new(f).lines().map_while(Result::ok) {
+                // 单行损坏（如断电截断）跳过，不影响其余条目
+                if let Ok(e) = serde_json::from_str::<LogEntry>(&line) {
+                    if log_filter_matches(&filter, &e.kind) {
+                        out.push(e);
+                    }
                 }
             }
         }
-    }
-    out.sort_by_key(|a| std::cmp::Reverse(a.ts_ms));
-    out
+        out.sort_by_key(|a| std::cmp::Reverse(a.ts_ms));
+        out
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
-pub fn clear_logs(filter: String, app: AppHandle) -> Result<usize, String> {
-    let _lock = LOG_LOCK.lock().unwrap();
-    let removed = clear_log_file(&logs_path(), &filter)?;
-    let _ = app.emit("logs-cleared", json!({ "filter": filter }));
-    Ok(removed)
+pub async fn clear_logs(filter: String, app: AppHandle) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut metrics = lock_unpoison(&LOG_STATE, "LOG_STATE");
+        let removed = clear_log_file(&logs_path(), &filter)?;
+        metrics.initialized = false;
+        let _ = app.emit("logs-cleared", json!({ "filter": filter }));
+        Ok(removed)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 #[tauri::command]
 pub async fn steam_cover(include_global: bool, app: tauri::AppHandle) -> Result<CoverReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _steam_op = STEAM_OP.try_lock().map_err(|_| "Steam 正在应用操作，请稍候重试")?;
+        let _steam_op = try_lock_unpoison(&STEAM_OP, "STEAM_OP", "Steam 正在应用操作，请稍候重试")?;
         let generation = STEAM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         let result = cover_locked(include_global, app.clone(), generation);
         steam_progress(&app, generation, "idle", "", None);
@@ -3491,108 +4000,129 @@ pub async fn steam_cover(include_global: bool, app: tauri::AppHandle) -> Result<
 }
 
 #[tauri::command]
-pub fn start(app: tauri::AppHandle) -> Result<(), String> {
-    let cell = GUARD.get_or_init(|| Mutex::new(None));
-    let mut g = cell.lock().unwrap();
-    if g.is_some() {
-        return Ok(()); // 幂等：已在跑直接成功
-    }
-
-    let settings = load_settings();
-    // 路径有效性前置校验：防止守护在无效根目录下 create_dir_all 长出垃圾文件树
-    if let Some(lr) = settings.lol_root.as_deref() {
-        if !lr.trim().is_empty() && !validate_roots(lr, "").lol {
-            return Err("LOL 根目录无效（未找到 LeagueClient.exe），请先在路径设置中修正".to_string());
+pub async fn start(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cell = GUARD.get_or_init(|| Mutex::new(None));
+        let mut g = lock_unpoison(cell, "GUARD");
+        if g.is_some() {
+            return Ok(()); // 幂等：已在跑直接成功
         }
-    }
-    let lol_root = settings
-        .lol_root
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "未配置 LOL 根目录，请先在路径设置中指定".to_string())?;
 
-    // 启动日志
-    log(
-        "lol",
-        "LOL 守护启动",
-        &format!("开始每 200ms 循环覆盖内置配置到 {}", lol_root),
-        true,
-    );
+        let settings = load_settings();
+        // 路径有效性前置校验：防止守护在无效根目录下 create_dir_all 长出垃圾文件树
+        if let Some(lr) = settings.lol_root.as_deref() {
+            if !lr.trim().is_empty() && !validate_roots(lr, "").lol {
+                return Err("LOL 根目录无效（未找到 LeagueClient.exe），请先在路径设置中修正".to_string());
+            }
+        }
+        let lol_root = settings
+            .lol_root
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "未配置 LOL 根目录，请先在路径设置中指定".to_string())?;
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let count = Arc::new(AtomicU64::new(0));
-    let start_ms = now_ms();
+        // 启动日志
+        log(
+            "lol",
+            "LOL 守护启动",
+            &format!("开始每 200ms 循环覆盖内置配置到 {}", lol_root),
+            true,
+        );
 
-    // 后台守护线程（AppHandle 可跨线程：tauri 2 AppHandle 为 Send + Sync）
-    let thread = {
-        let lol_root = lol_root.clone();
-        let stop_flag2 = stop_flag.clone();
-        let count2 = count.clone();
-        let app2 = app.clone();
-        std::thread::spawn(move || run_loop(app2, lol_root, start_ms, stop_flag2, count2))
-    };
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let count = Arc::new(AtomicU64::new(0));
+        let start_ms = now_ms();
+        let (done_tx, done_rx) = mpsc::channel();
 
-    *g = Some(GuardHandle { stop_flag, thread, start_ms, count });
-    // 同步全局守护开关（AppStatus.lol_guard_on 的数据源，前端 get_status 依赖）
-    set_guard_running(true);
-    Ok(())
+        // 后台守护线程（AppHandle 可跨线程：tauri 2 AppHandle 为 Send + Sync）
+        let thread = {
+            let lol_root = lol_root.clone();
+            let stop_flag2 = stop_flag.clone();
+            let count2 = count.clone();
+            let app2 = app.clone();
+            std::thread::spawn(move || run_loop(app2, lol_root, start_ms, stop_flag2, count2, done_tx))
+        };
+
+        *g = Some(GuardHandle { stop_flag, thread, done_rx, start_ms, count });
+        // 同步全局守护开关（AppStatus.lol_guard_on 的数据源，前端 get_status 依赖）
+        set_guard_running(true);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn stop(app: tauri::AppHandle) -> Result<GuardSummary, String> {
-    let cell = GUARD.get_or_init(|| Mutex::new(None));
-    let handle = {
-        let mut g = cell.lock().unwrap();
-        match g.take() {
-            Some(h) => {
-                h.stop_flag.store(true, Ordering::SeqCst);
-                set_guard_running(false);
-                h
-            },
-            None => return Err("LOL 守护未在运行".to_string()),
+pub async fn stop(app: tauri::AppHandle) -> Result<GuardSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cell = GUARD.get_or_init(|| Mutex::new(None));
+        let handle = {
+            let mut g = lock_unpoison(cell, "GUARD");
+            match g.take() {
+                Some(h) => {
+                    h.stop_flag.store(true, Ordering::SeqCst);
+                    set_guard_running(false);
+                    h
+                },
+                None => return Err("LOL 守护未在运行".to_string()),
+            }
+        }; // 锁在此释放：线程自停时要拿同一把锁清理，join 前绝不能持锁（防死锁）
+
+        if handle.done_rx.recv_timeout(Duration::from_secs(3)).is_ok() {
+            let _ = handle.thread.join();
+        } else {
+            let _ = handle.thread.join();
         }
-    }; // 锁在此释放：线程自停时要拿同一把锁清理，join 前绝不能持锁（防死锁）
 
-    let _ = handle.thread.join();
+        let summary = GuardSummary {
+            count: handle.count.load(Ordering::SeqCst),
+            elapsed_ms: now_ms().saturating_sub(handle.start_ms),
+        };
 
-    let summary = GuardSummary {
-        count: handle.count.load(Ordering::SeqCst),
-        elapsed_ms: now_ms().saturating_sub(handle.start_ms),
-    };
+        // 结束日志（kind="lol"，含轮次/时长/结果）
+        log(
+            "lol",
+            "LOL 守护停止",
+            &format!(
+                "累计覆盖 {} 轮，累计运行 {}。",
+                summary.count,
+                fmt_duration(summary.elapsed_ms)
+            ),
+            true,
+        );
 
-    // 结束日志（kind="lol"，含轮次/时长/结果）
-    log(
-        "lol",
-        "LOL 守护停止",
-        &format!(
-            "累计覆盖 {} 轮，累计运行 {}。",
-            summary.count,
-            fmt_duration(summary.elapsed_ms)
-        ),
-        true,
-    );
+        // 推送最终统计，前端定格显示
+        let _ = app.emit("guard-stats", summary.clone());
 
-    // 推送最终统计，前端定格显示
-    let _ = app.emit("guard-stats", summary.clone());
-
-    Ok(summary)
+        Ok(summary)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 /// 账号列表（前端账号模态渲染）
 #[tauri::command]
-pub fn accounts_list() -> Result<Vec<SteamAccount>, String> {
-    portable_accounts()
+pub async fn accounts_list() -> Result<Vec<SteamAccount>, String> {
+    tauri::async_runtime::spawn_blocking(portable_accounts)
+        .await
+        .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn set_steam_account_favorite(account_name: String, favorite: bool) -> Result<(), String> {
-    account_store::set_favorite(&creds_path(), &account_name, favorite)
+pub async fn set_steam_account_favorite(account_name: String, favorite: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || account_store::set_favorite(&creds_path(), &account_name, favorite))
+        .await
+        .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn account_password(sid64: String, account_name: Option<String>) -> Result<String, String> {
-    let account = select_portable_account(&portable_accounts()?, &sid64, account_name.as_deref())?;
-    get_cred(&account.account_name).filter(|password| !password.is_empty())
-        .ok_or_else(|| "本机未保存该账号的可用密码，请先补充密码".into())
+pub async fn account_password(sid64: String, account_name: Option<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let account = select_portable_account(&portable_accounts()?, &sid64, account_name.as_deref())?;
+        get_cred(&account.account_name).filter(|password| !password.is_empty())
+            .ok_or_else(|| "本机未保存该账号的可用密码，请先补充密码".into())
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 #[derive(Serialize)]
@@ -3645,7 +4175,7 @@ pub async fn switch_account(sid64: String, account_name: Option<String>, app: Ap
 #[tauri::command]
 pub async fn delete_account(sid64: String, account_name: Option<String>, app: AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _steam_op = STEAM_OP.try_lock().map_err(|_| "Steam 正在应用操作，请稍候重试")?;
+        let _steam_op = try_lock_unpoison(&STEAM_OP, "STEAM_OP", "Steam 正在应用操作，请稍候重试")?;
         let result = delete_locked(&sid64, account_name.as_deref(), &app);
         match &result {
             Ok(name) => log("acct", "删除 Steam 账号", &format!("已删除 {name}"), true),
