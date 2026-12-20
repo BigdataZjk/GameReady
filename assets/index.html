@@ -1814,6 +1814,10 @@ function render(){
   if(p==='logs') ensureLogs();
   if(p==='steam') refreshAccounts();
   if(p==='lol') refreshLolAccounts();
+  if(p==='lol-tools'){
+    renderLolToolsControls();
+    renderLolPriorityList();
+  }
 }
 /* ---------- 左侧导航长按拖拽排序（2026-09-29，手机式交互） ----------
    按住 400ms 进入拖拽：ghost 跟随指针、其余图标 FLIP 动画实时腾位，可跨中部分隔线；
@@ -3611,6 +3615,7 @@ $('btnClose').addEventListener('click', async ()=>{
   const w = getCurrentWindow();
   try{
     if(settingsTimer){ clearTimeout(settingsTimer); settingsTimer = null; await flushSettings(); }
+    await flushLolToolsConfig();
     if(state.settings && state.settings.close_behavior === 'tray') await w.hide();
     else await w.close();
   }catch(_){ /* 窗口操作失败静默 */ }
@@ -3698,6 +3703,7 @@ const lolToolsState = {
   clientState: 'disconnected', // 'disconnected' | 'launching' | 'ready'
   clientError: null,
   loading: false,
+  configLoaded: false,
   running: false,
   stopping: false,
   activeRunId: null,
@@ -3836,6 +3842,9 @@ function matchChampFuzzy(c, rawQuery){
 
 function isLolToolsReady(){
   return lolToolsState.clientState === 'ready' || (lolToolsState.clientRunning && lolToolsState.connected);
+}
+function canEditLolQueue(){
+  return !lolToolsState.running && (!hasTauri || lolToolsState.configLoaded);
 }
 
 /* 实时预算沙盘：按当前蓝精萃 + 优先队列 + 两个策略开关模拟实际可购清单 */
@@ -4066,6 +4075,7 @@ function renderLolConfirmCard(){
 function renderLolToolsControls(){
   const ready = isLolToolsReady();
   const busy = lolToolsState.running;
+  const locked = !canEditLolQueue();
   const warn = $('lolToolsConnWarn');
   warn.hidden = ready;
   if(!ready){
@@ -4101,18 +4111,18 @@ function renderLolToolsControls(){
   $('ltDisenchantOeBtn').title = ready ? '分解皮肤碎片、永恒星碑碎片、守卫、图标、表情等' : '请先启动并登录 LOL 客户端进入大厅';
   $('lolToolsRefresh').disabled = lolToolsState.loading || busy;
 
-  // 运行期间锁定队列编辑与策略开关
-  $('ltOpenPicker').disabled = busy;
-  $('ltClearPriority').disabled = busy || lolToolsState.priority.length === 0;
+  // 运行期间及初始配置加载完成前锁定队列编辑与策略开关
+  $('ltOpenPicker').disabled = locked;
+  $('ltClearPriority').disabled = locked || lolToolsState.priority.length === 0;
   const fillEl = $('ltFillCheapest'), stopEl = $('ltStopUnaffordable');
   fillEl.classList.toggle('on', !!lolToolsState.fillCheapest);
   fillEl.setAttribute('aria-checked', String(!!lolToolsState.fillCheapest));
-  fillEl.setAttribute('aria-disabled', String(busy));
+  fillEl.setAttribute('aria-disabled', String(locked));
   stopEl.classList.toggle('on', !!lolToolsState.stopOnUnaffordable);
   stopEl.setAttribute('aria-checked', String(!!lolToolsState.stopOnUnaffordable));
-  stopEl.setAttribute('aria-disabled', String(busy));
+  stopEl.setAttribute('aria-disabled', String(locked));
 
-  if(busy) resetLtClearConfirm();
+  if(locked) resetLtClearConfirm();
   updateLolToolsEntryBadge();
   renderLolConfirmCard();
 }
@@ -4123,24 +4133,34 @@ let ltSaveDirty = false;
 let ltConfigEditVersion = 0;
 function flushLolToolsConfig(){
   if(ltSaveTimer){ clearTimeout(ltSaveTimer); ltSaveTimer = null; }
-  if(!hasTauri || !ltSaveDirty) return ltSaveInflight;
-  ltSaveDirty = false;
-  const payload = {
-    priorityChampions: [...lolToolsState.priority],
-    fillCheapestAfterPriority: !!lolToolsState.fillCheapest,
-    stopOnUnaffordablePriority: !!lolToolsState.stopOnUnaffordable,
-  };
-  ltSaveInflight = ltSaveInflight
-    .then(() => invoke('lol_tools_save_config', payload))
-    .catch(e => toast('保存优先级配置失败：' + errText(e), 'err'));
+  if(!hasTauri) return ltSaveInflight;
+  if(!ltSaveDirty || !lolToolsState.configLoaded) return ltSaveInflight;
+  ltSaveInflight = ltSaveInflight.then(async () => {
+    while(ltSaveDirty && lolToolsState.configLoaded){
+      ltSaveDirty = false;
+      const payload = {
+        priorityChampions: [...lolToolsState.priority],
+        fillCheapestAfterPriority: !!lolToolsState.fillCheapest,
+        stopOnUnaffordablePriority: !!lolToolsState.stopOnUnaffordable,
+      };
+      try{
+        await invoke('lol_tools_save_config', payload);
+      }catch(e){
+        ltSaveDirty = true;
+        toast('保存优先级配置失败：' + errText(e), 'err');
+        throw e;
+      }
+    }
+  }).catch(() => {});
   return ltSaveInflight;
 }
 function saveLolToolsConfig(){
+  if(hasTauri && !lolToolsState.configLoaded) return;
   ltConfigEditVersion++;
   if(!hasTauri) return;
   ltSaveDirty = true;
   if(ltSaveTimer) clearTimeout(ltSaveTimer);
-  ltSaveTimer = setTimeout(() => { ltSaveTimer = null; flushLolToolsConfig(); }, 120);
+  ltSaveTimer = setTimeout(() => { ltSaveTimer = null; flushLolToolsConfig(); }, 40);
 }
 
 const LT_ACT_SVGS = {
@@ -4156,18 +4176,19 @@ function renderLolPriorityList(opts = {}){
   const prioEl = $('ltPriorityList');
   const prevPrioScroll = prioEl.scrollTop;
   const busy = lolToolsState.running;
+  const locked = !canEditLolQueue();
   const plan = computeBuyPlan();
 
   $('ltPrioCount').textContent = String(lolToolsState.priority.length);
   $('ltDrawerCount').textContent = `队列 ${lolToolsState.priority.length}`;
-  $('ltClearPriority').disabled = busy || lolToolsState.priority.length === 0;
+  $('ltClearPriority').disabled = locked || lolToolsState.priority.length === 0;
   if(!lolToolsState.priority.length) resetLtClearConfirm();
 
   // 清理已拥有按钮（仅当队列中存在已拥有英雄时显示）
   const ownedInQueue = lolToolsState.priority.filter(id => byId.get(id)?.owned).length;
   const cleanBtn = $('ltCleanOwned');
   cleanBtn.hidden = ownedInQueue === 0;
-  cleanBtn.disabled = busy;
+  cleanBtn.disabled = locked;
   if(ownedInQueue > 0) cleanBtn.textContent = `清理已拥有 (${ownedInQueue})`;
 
   // 预算沙盘实时摘要
@@ -4185,9 +4206,11 @@ function renderLolPriorityList(opts = {}){
   }
 
   prioEl.classList.toggle('single', lolToolsState.priority.length <= 1);
-  prioEl.classList.toggle('locked', busy);
+  prioEl.classList.toggle('locked', locked);
   if(!lolToolsState.priority.length){
-    prioEl.innerHTML = '<div class="lt-empty">尚未添加优先英雄；点击右上角「+ 添加英雄」挑选</div>';
+    prioEl.innerHTML = hasTauri && !lolToolsState.configLoaded
+      ? '<div class="lt-empty">正在读取已保存的优先队列…</div>'
+      : '<div class="lt-empty">尚未添加优先英雄；点击右上角「+ 添加英雄」挑选</div>';
   } else {
     prioEl.innerHTML = lolToolsState.priority.map((id, idx) => {
       const c = byId.get(id);
@@ -4212,10 +4235,10 @@ function renderLolPriorityList(opts = {}){
         ${statusHtml}
         <span class="lt-prio-price">${esc(price)}</span>
         <span class="lt-mini-btns">
-          <button type="button" data-act="top" data-idx="${idx}" ${(busy || idx===0)?'disabled':''} aria-label="置顶" title="置顶">${LT_ACT_SVGS.top}</button>
-          <button type="button" data-act="up" data-idx="${idx}" ${(busy || idx===0)?'disabled':''} aria-label="上移" title="上移">${LT_ACT_SVGS.up}</button>
-          <button type="button" data-act="down" data-idx="${idx}" ${(busy || idx===lolToolsState.priority.length-1)?'disabled':''} aria-label="下移" title="下移">${LT_ACT_SVGS.down}</button>
-          <button type="button" data-act="del" data-idx="${idx}" ${busy?'disabled':''} aria-label="移除" title="移除">${LT_ACT_SVGS.del}</button>
+          <button type="button" data-act="top" data-idx="${idx}" ${(locked || idx===0)?'disabled':''} aria-label="置顶" title="置顶">${LT_ACT_SVGS.top}</button>
+          <button type="button" data-act="up" data-idx="${idx}" ${(locked || idx===0)?'disabled':''} aria-label="上移" title="上移">${LT_ACT_SVGS.up}</button>
+          <button type="button" data-act="down" data-idx="${idx}" ${(locked || idx===lolToolsState.priority.length-1)?'disabled':''} aria-label="下移" title="下移">${LT_ACT_SVGS.down}</button>
+          <button type="button" data-act="del" data-idx="${idx}" ${locked?'disabled':''} aria-label="移除" title="移除">${LT_ACT_SVGS.del}</button>
         </span>
       </div>`;
     }).join('');
@@ -4480,6 +4503,38 @@ function applyLolToolsProgress(p){
   }
 }
 
+let ltLocalConfigPromise = null;
+async function loadLolToolsLocalConfig(){
+  if(!hasTauri) return;
+  if(ltLocalConfigPromise) return ltLocalConfigPromise;
+  const editVerBefore = ltConfigEditVersion;
+  ltLocalConfigPromise = (async () => {
+    try{
+      const cfg = await invoke('lol_tools_get_config');
+      if(!cfg || typeof cfg !== 'object') return;
+      if(!lolToolsState.champions.length && Array.isArray(cfg.champions_cache) && cfg.champions_cache.length){
+        lolToolsState.champions = enrichChampions(cfg.champions_cache);
+      }
+      if(!ltSaveDirty && editVerBefore === ltConfigEditVersion){
+        lolToolsState.priority = Array.isArray(cfg.priority_champions) ? cfg.priority_champions : [];
+        lolToolsState.fillCheapest = cfg.fill_cheapest_after_priority !== false;
+        lolToolsState.stopOnUnaffordable = !!cfg.stop_on_unaffordable_priority;
+      }
+      lolToolsState.configLoaded = true;
+      if($('page-lol-tools').classList.contains('show')){
+        renderLolToolsControls();
+        renderLolPriorityList();
+        if(lolToolsState.drawerOpen) renderLolCandidates();
+      }
+    }catch(_){
+      // 忽略（由后续 refreshLolTools 兜底读取快照）
+    }finally{
+      ltLocalConfigPromise = null;
+    }
+  })();
+  return ltLocalConfigPromise;
+}
+
 let ltRefreshSeq = 0;
 let ltRefreshPending = false;
 let ltPendingRenderAfterDrag = false;
@@ -4493,7 +4548,7 @@ async function refreshLolTools(){
   lolToolsState.loading = true;
   renderLolToolsControls();
   try{
-    if(ltSaveDirty) await flushLolToolsConfig();
+    await flushLolToolsConfig();
     const editVerBefore = ltConfigEditVersion;
     const snap = await invoke('lol_tools_snapshot');
     if(seq !== ltRefreshSeq) return;
@@ -4528,6 +4583,7 @@ async function refreshLolTools(){
       lolToolsState.fillCheapest = snap.fill_cheapest_after_priority !== false;
       lolToolsState.stopOnUnaffordable = !!snap.stop_on_unaffordable_priority;
     }
+    lolToolsState.configLoaded = true;
     lolToolsState.beCapsuleCount = Number(snap.be_capsule_count || 0);
     lolToolsState.beLootCount = Number(snap.be_loot_count || 0);
     lolToolsState.beShardCount = snap.be_shard_count != null ? Number(snap.be_shard_count) : lolToolsState.beLootCount;
@@ -4569,7 +4625,7 @@ async function refreshLolTools(){
 }
 
 function openLolPicker(){
-  if(lolToolsState.running) return;
+  if(!canEditLolQueue()) return;
   resetLtClearConfirm();
   closeLolConfirm();
   lolToolsState.drawerOpen = true;
@@ -4581,13 +4637,14 @@ function closeLolPicker(){
   lolToolsState.drawerOpen = false;
   $('ltPickerDrawer').hidden = true;
 }
-function openLolTools(){
+async function openLolTools(){
   closeLolPicker();
   closeLolConfirm();
   resetLtClearConfirm();
   if(!lolToolsState.running && !lolToolsState.lastResult) $('ltProgressBox').hidden = true;
   if(location.hash !== '#lol-tools') location.hash = 'lol-tools';
   else render();
+  if(!lolToolsState.configLoaded) await loadLolToolsLocalConfig();
   refreshLolTools();
 }
 function closeLolTools(){
@@ -4703,14 +4760,14 @@ $('ltJumpLogsBtn').addEventListener('click', e => {
 });
 
 function toggleFillCheapest(){
-  if(lolToolsState.running) return;
+  if(!canEditLolQueue()) return;
   lolToolsState.fillCheapest = !lolToolsState.fillCheapest;
   renderLolToolsControls();
   renderLolPriorityList();
   saveLolToolsConfig();
 }
 function toggleStopUnaffordable(){
-  if(lolToolsState.running) return;
+  if(!canEditLolQueue()) return;
   lolToolsState.stopOnUnaffordable = !lolToolsState.stopOnUnaffordable;
   renderLolToolsControls();
   renderLolPriorityList();
@@ -4726,7 +4783,7 @@ $('ltStopUnaffordable').addEventListener('keydown', e => {
 });
 
 $('ltCleanOwned').addEventListener('click', () => {
-  if(lolToolsState.running) return;
+  if(!canEditLolQueue()) return;
   const byId = new Map(lolToolsState.champions.map(c => [c.id, c]));
   const before = lolToolsState.priority.length;
   lolToolsState.priority = lolToolsState.priority.filter(id => !byId.get(id)?.owned);
@@ -4741,7 +4798,7 @@ $('ltCleanOwned').addEventListener('click', () => {
 
 /* 清空优先队列：两步内联确认（3s 自动复原） */
 $('ltClearPriority').addEventListener('click', () => {
-  if(lolToolsState.running || !lolToolsState.priority.length) return;
+  if(!canEditLolQueue() || !lolToolsState.priority.length) return;
   if(!ltClearConfirming){
     ltClearConfirming = true;
     const btn = $('ltClearPriority');
@@ -4763,7 +4820,7 @@ $('ltChampSearch').addEventListener('keydown', e => {
   if(e.isComposing || e.keyCode === 229) return;
   if(e.key !== 'Enter') return;
   e.preventDefault();
-  if(lolToolsState.running) return;
+  if(!canEditLolQueue()) return;
   const pickedSet = new Set(lolToolsState.priority);
   const first = getFilteredCandidates().find(c => !pickedSet.has(c.id));
   if(!first) return;
@@ -4807,7 +4864,7 @@ document.querySelectorAll('#ltPickerDrawer .lt-filter-row').forEach(row => {
 
 /* 单向加入：仅允许未入队项加入优先队列 */
 $('ltChampCandidates').addEventListener('click', e => {
-  if(lolToolsState.running) return;
+  if(!canEditLolQueue()) return;
   const btn = e.target.closest('.lt-cand:not(.in-queue)');
   if(!btn || btn.disabled) return;
   const id = Number(btn.dataset.id);
@@ -4820,7 +4877,7 @@ $('ltChampCandidates').addEventListener('click', e => {
 
 /* 优先队列单行操作：置顶 / 上移 / 下移 / 移除 + 恢复键盘焦点 */
 $('ltPriorityList').addEventListener('click', e => {
-  if(lolToolsState.running) return;
+  if(!canEditLolQueue()) return;
   const btn = e.target.closest('button[data-act]');
   if(!btn || btn.disabled) return;
   const idx = Number(btn.dataset.idx);
@@ -4955,7 +5012,7 @@ function onLtPointerMove(e){
 function onLtPointerUp(){ ltFinishDrag(true); }
 function onLtPointerCancel(){ ltFinishDrag(false); }
 $('ltPriorityList').addEventListener('pointerdown', e => {
-  if(lolToolsState.running) return;
+  if(!canEditLolQueue()) return;
   if(e.button !== 0) return;
   if(e.target.closest('button')) return;
   const row = e.target.closest('.lt-prio-item');
@@ -5044,6 +5101,20 @@ async function init(){
   await on('lol-backup-changed',e=>applyLolBackup(e.payload));
   await on('shared-backup-changed',()=>{refreshSharedBackup(true);refreshBackup();refreshLolBackup();});
   await on('lol-accounts-changed',()=>{refreshLolAccounts();refreshLolBackup();});
+  try{
+    const w = getCurrentWindow && getCurrentWindow();
+    if(w && typeof w.onCloseRequested === 'function'){
+      await w.onCloseRequested(async () => {
+        try{
+          if(settingsTimer){ clearTimeout(settingsTimer); settingsTimer = null; await flushSettings(); }
+        }catch(_){}
+        try{ await flushLolToolsConfig(); }catch(_){}
+      });
+    }
+  }catch(_){}
+  window.addEventListener('pagehide', () => { flushLolToolsConfig(); });
+  window.addEventListener('beforeunload', () => { flushLolToolsConfig(); });
+  loadLolToolsLocalConfig().catch(()=>{});
   refreshUpdateStatus();
   try{ await refreshStatus(); }
   catch(e){ toast('状态读取失败：'+errText(e), 'err'); }

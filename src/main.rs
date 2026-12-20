@@ -437,6 +437,7 @@ fn main() {
             lol_accounts::lol_backup_save,
             lol_accounts::lol_backup_test,
             lol_accounts::lol_backup_sync,
+            lol_tools::lol_tools_get_config,
             lol_tools::lol_tools_snapshot,
             lol_tools::lol_tools_save_config,
             lol_tools::lol_tools_stop,
@@ -735,13 +736,34 @@ fn checked_settings() -> Result<Settings, String> {
 /// Write beside the destination, then replace it only after the complete write succeeds.
 /// Frequent game-config writes skip fsync; credentials and settings persist before replacement.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8], durable: bool) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         file.write_all(bytes)?;
         if durable { file.sync_all()?; }
         drop(file);
-        fs::rename(&tmp, path)
+        const RETRY_DELAYS_MS: [u64; 5] = [20, 40, 60, 100, 150];
+        let mut attempt = 0usize;
+        loop {
+            match fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let is_transient = err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32));
+                    if is_transient && attempt < RETRY_DELAYS_MS.len() {
+                        std::thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
     })();
     if result.is_err() { let _ = fs::remove_file(&tmp); }
     result

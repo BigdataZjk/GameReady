@@ -202,6 +202,16 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
             };
             return clone({ ...f.status, steam_operation: f.operation });
           }
+          if(command === 'lol_tools_get_config') {
+            const f = window.backupFixture;
+            if(f.holdLolConfig) await new Promise(resolve => f.releaseLolConfig = resolve);
+            return {
+              priority_champions: clone(f.lolTools.priority_champions || []),
+              fill_cheapest_after_priority: f.lolTools.fill_cheapest_after_priority !== false,
+              stop_on_unaffordable_priority: !!f.lolTools.stop_on_unaffordable_priority,
+              champions_cache: clone((f.lolTools.champions || []).map(c => ({ id: c.id, name: c.name, tags: c.tags || [], be_price: c.be_price })))
+            };
+          }
           if(command === 'lol_tools_snapshot') {
             const f = window.backupFixture;
             if(f.holdLolSnapshot) await new Promise(resolve => f.releaseLolSnapshot = resolve);
@@ -209,6 +219,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
           }
           if(command === 'lol_tools_save_config') {
             const f = window.backupFixture;
+            if(f.holdLolSave) await new Promise(resolve => f.releaseLolSave = resolve);
             f.lolTools.priority_champions = clone(args.priorityChampions || []);
             f.lolTools.fill_cheapest_after_priority = !!args.fillCheapestAfterPriority;
             if(args.stopOnUnaffordablePriority !== undefined) {
@@ -1772,6 +1783,128 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     await page.locator('#ltDismissResultBtn').click();
     await page.evaluate(() => { window.backupFixture.failLolTask = false; });
     console.log('PASS LOL tools full flow: dual-viewport layout, 3-state conn, budget sandbox, statstone guard, 2-col dynamic picker, dedup, stop lock, receipt card & error cleanup');
+
+    // 3b. 持久化专项：启动未加载锁定不覆写空队列 + 本地配置秒恢复顺序 + 飞行期刷新等待 + 关闭窗口前强制 flush
+    const persistPage = await browser.newPage({ viewport: { width: 480, height: 660 } });
+    persistPage.setDefaultTimeout(10000);
+    persistPage.on('pageerror', error => errors.push(error.message));
+    await persistPage.addInitScript(() => {
+      const listeners = {};
+      const clone = v => structuredClone(v);
+      const saved = {
+        priority_champions: [103, 777, 157],
+        fill_cheapest_after_priority: true,
+        stop_on_unaffordable_priority: false,
+        champions: [
+          { id: 103, name: '九尾妖狐 阿狸', tags: ['mage'], be_price: 3150, original_price: 3150, owned: false },
+          { id: 777, name: '封魔剑魂 永恩', tags: ['assassin'], be_price: 3150, original_price: 3150, owned: false },
+          { id: 157, name: '疾风剑豪 亚索', tags: ['fighter'], be_price: 1575, original_price: 1575, owned: false },
+        ],
+      };
+      window.persistFixture = {
+        saved,
+        calls: [],
+        holdConfig: true,
+        holdSnapshot: true,
+        holdSave: false,
+      };
+      window.__TAURI__ = {
+        event: { listen: async (n, fn) => { (listeners[n] ||= []).push(fn); return () => {}; } },
+        dialog: { open: async () => null },
+        window: { getCurrentWindow: () => ({ onCloseRequested: async () => {}, minimize() {}, hide() {}, close() {} }) },
+        core: {
+          invoke: async (command, args = {}) => {
+            const f = window.persistFixture;
+            f.calls.push({ command, args: clone(args) });
+            if(command === 'get_status') return { lol_root: 'D:\\LOL', steam_root: 'D:\\Steam', paths_valid: { lol: true, steam: true }, steam_running: false, lol_client_running: false, lol_guard_on: false, steam_operation: null };
+            if(command === 'get_settings') return { accent: '#5E8BFF', close_behavior: 'tray', autostart: false, start_minimized: false };
+            if(command === 'accounts_list' || command === 'lol_accounts_list' || command === 'list_logs') return [];
+            if(command === 'update_status') return { current_version: '0.1.29', latest_version: null, available: false, status: 'idle', message: '', downloaded_path: null };
+            if(command === 'backup_get' || command === 'lol_backup_get') return { state_version: 1, config: { enabled: false }, config_verified: false, status: 'idle', queue: [], missing_password_accounts: [], unconfirmed_password_accounts: [] };
+            if(command === 'shared_backup_get') return { state_version: 1, connection: { host: '', port: 22, username: '', password: '', fingerprint: '' }, games: { steam: { enabled: false }, lol: { enabled: false } } };
+            if(command === 'lol_tools_get_config') {
+              if(f.holdConfig) await new Promise(r => f.releaseConfig = r);
+              return {
+                priority_champions: clone(f.saved.priority_champions),
+                fill_cheapest_after_priority: f.saved.fill_cheapest_after_priority,
+                stop_on_unaffordable_priority: f.saved.stop_on_unaffordable_priority,
+                champions_cache: clone(f.saved.champions.map(c => ({ id: c.id, name: c.name, tags: c.tags, be_price: c.be_price })))
+              };
+            }
+            if(command === 'lol_tools_snapshot') {
+              if(f.holdSnapshot) await new Promise(r => f.releaseSnapshot = r);
+              return {
+                client_connected: false,
+                client_state: 'disconnected',
+                client_error: '未检测到运行中的 LOL 客户端',
+                blue_essence: null,
+                orange_essence: null,
+                champions: clone(f.saved.champions),
+                priority_champions: clone(f.saved.priority_champions),
+                fill_cheapest_after_priority: f.saved.fill_cheapest_after_priority,
+                stop_on_unaffordable_priority: f.saved.stop_on_unaffordable_priority,
+                be_loot_count: 0, be_capsule_count: 0, be_shard_count: 0, be_perm_count: 0, be_expected_essence: 0,
+                oe_loot_count: 0, oe_skin_shard_count: 0, oe_statstone_count: 0, oe_other_count: 0, oe_expected_essence: 0, oe_expected_essence_no_statstones: 0,
+                running_task: null
+              };
+            }
+            if(command === 'lol_tools_save_config') {
+              if(f.holdSave) await new Promise(r => f.releaseSave = r);
+              f.saved.priority_champions = clone(args.priorityChampions || []);
+              f.saved.fill_cheapest_after_priority = !!args.fillCheapestAfterPriority;
+              if(args.stopOnUnaffordablePriority !== undefined) f.saved.stop_on_unaffordable_priority = !!args.stopOnUnaffordablePriority;
+              return null;
+            }
+            return null;
+          }
+        }
+      };
+    });
+    await persistPage.goto(pathToFileURL(path.resolve(__dirname, '../assets/index.html')).href);
+    await persistPage.locator('#openLolTools').click();
+    await persistPage.waitForFunction(() => document.querySelector('#page-lol-tools').classList.contains('show'));
+    // A. 配置尚未加载完成前锁定编辑，点击策略开关不得将空队列覆写进后端
+    assert.equal(await persistPage.locator('#ltOpenPicker').isDisabled(), true);
+    assert.equal(await persistPage.locator('#ltFillCheapest').getAttribute('aria-disabled'), 'true');
+    await persistPage.locator('#ltFillCheapest').click({ force: true });
+    assert.equal(await persistPage.evaluate(() => window.persistFixture.calls.filter(c => c.command === 'lol_tools_save_config').length), 0);
+    // B. 即使 LCU 快照仍在挂起，仅凭 lol_tools_get_config 即刻恢复精确顺序 [103, 777, 157] 与缓存英雄名称
+    await persistPage.evaluate(() => { const f = window.persistFixture; f.holdConfig = false; f.releaseConfig(); delete f.releaseConfig; });
+    await persistPage.waitForFunction(() => lolToolsState.configLoaded === true);
+    assert.deepEqual(await persistPage.evaluate(() => [...lolToolsState.priority]), [103, 777, 157]);
+    assert.deepEqual(
+      await persistPage.locator('#ltPriorityList .lt-prio-item').evaluateAll(els => els.map(el => Number(el.dataset.id))),
+      [103, 777, 157]
+    );
+    await persistPage.evaluate(() => { const f = window.persistFixture; f.holdSnapshot = false; f.releaseSnapshot(); delete f.releaseSnapshot; });
+    await persistPage.waitForFunction(() => !lolToolsState.loading);
+    // C. 在途保存尚未返回时触发 refreshLolTools()，必须先等待保存完成后再请求 snapshot
+    await persistPage.evaluate(() => { window.persistFixture.holdSave = true; });
+    await persistPage.locator('#ltPriorityList .lt-prio-item[data-id="157"] button[data-act="top"]').click();
+    assert.deepEqual(await persistPage.evaluate(() => [...lolToolsState.priority]), [157, 103, 777]);
+    const refreshAfterSave = await persistPage.evaluate(async () => {
+      const f = window.persistFixture;
+      const startCallLen = f.calls.length;
+      const rPromise = refreshLolTools();
+      await new Promise(r => setTimeout(r, 70));
+      const snapIssuedBeforeSaveDone = f.calls.slice(startCallLen).some(c => c.command === 'lol_tools_snapshot');
+      f.holdSave = false;
+      f.releaseSave();
+      delete f.releaseSave;
+      await rPromise;
+      return { snapIssuedBeforeSaveDone, orderAfterRefresh: [...lolToolsState.priority], savedOrder: [...f.saved.priority_champions] };
+    });
+    assert.deepEqual(refreshAfterSave, {
+      snapIssuedBeforeSaveDone: false,
+      orderAfterRefresh: [157, 103, 777],
+      savedOrder: [157, 103, 777]
+    });
+    // D. 调序后防抖未落地时立刻点 #btnClose，必须强制 flush 落盘最新顺序
+    await persistPage.locator('#ltPriorityList .lt-prio-item[data-id="777"] button[data-act="top"]').click();
+    await persistPage.locator('#btnClose').click();
+    await persistPage.waitForFunction(() => JSON.stringify(window.persistFixture.saved.priority_champions) === '[777,157,103]');
+    await persistPage.close();
+    console.log('PASS LOL priority persistence: pre-load lock, instant recovery, inflight save barrier & flush-on-close');
 
     // 4. 路径模态 #pathMask 无障碍、去 1.4s 延迟与并发保护
     await page.locator('#closeLolTools').click();

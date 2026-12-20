@@ -393,22 +393,131 @@ fn config_path() -> PathBuf {
     crate::data_dir().join("lol_tools.json")
 }
 
+fn backup_config_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
+}
+
+fn corrupt_config_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".corrupt");
+    PathBuf::from(os)
+}
+
+fn read_file_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
+    const RETRY_DELAYS_MS: [u64; 5] = [30, 30, 30, 30, 30];
+    let mut attempt = 0usize;
+    loop {
+        match fs::read(path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => {
+                let is_transient = err.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(err.raw_os_error(), Some(5 | 32));
+                if is_transient && attempt < RETRY_DELAYS_MS.len() {
+                    std::thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                    attempt += 1;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+fn parse_config_bytes(bytes: &[u8]) -> Result<LolToolsConfig, serde_json::Error> {
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    serde_json::from_slice(trimmed)
+}
+
+fn load_config_checked(path: &Path) -> Result<LolToolsConfig, String> {
+    let bak = backup_config_path(path);
+    match read_file_with_retry(path) {
+        Ok(bytes) => match parse_config_bytes(&bytes) {
+            Ok(cfg) => Ok(cfg),
+            Err(main_parse_err) => {
+                if let Ok(bak_bytes) = read_file_with_retry(&bak) {
+                    if let Ok(cfg) = parse_config_bytes(&bak_bytes) {
+                        let _ = fs::copy(path, corrupt_config_path(path));
+                        let _ = save_config_to(path, &cfg);
+                        crate::log(
+                            "lol",
+                            "LOL 工具配置恢复",
+                            "检测到配置损坏，已从热备自动恢复优先队列与配置",
+                            true,
+                        );
+                        return Ok(cfg);
+                    }
+                }
+                Err(format!("解析 LOL 工具配置失败：{main_parse_err}"))
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match read_file_with_retry(&bak) {
+                Ok(bak_bytes) => match parse_config_bytes(&bak_bytes) {
+                    Ok(cfg) => {
+                        let _ = save_config_to(path, &cfg);
+                        crate::log(
+                            "lol",
+                            "LOL 工具配置恢复",
+                            "主配置缺失，已从热备自动恢复优先队列与配置",
+                            true,
+                        );
+                        Ok(cfg)
+                    }
+                    Err(bak_parse_err) => {
+                        Err(format!("LOL 工具热备配置解析失败：{bak_parse_err}"))
+                    }
+                },
+                Err(bak_err) if bak_err.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(LolToolsConfig::default())
+                }
+                Err(bak_err) => Err(format!("读取 LOL 工具热备配置失败：{bak_err}")),
+            }
+        }
+        Err(main_io_err) => {
+            if let Ok(bak_bytes) = read_file_with_retry(&bak) {
+                if let Ok(cfg) = parse_config_bytes(&bak_bytes) {
+                    let _ = save_config_to(path, &cfg);
+                    crate::log(
+                        "lol",
+                        "LOL 工具配置恢复",
+                        "主配置暂时不可读，已从热备自动恢复优先队列与配置",
+                        true,
+                    );
+                    return Ok(cfg);
+                }
+            }
+            Err(format!("读取 LOL 工具配置失败：{main_io_err}"))
+        }
+    }
+}
+
+#[cfg(test)]
 fn load_config_from(path: &Path) -> LolToolsConfig {
-    let Ok(bytes) = fs::read(path) else {
-        return LolToolsConfig::default();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    load_config_checked(path).unwrap_or_default()
 }
 
 fn save_config_to(path: &Path, cfg: &LolToolsConfig) -> Result<(), String> {
     let bytes =
         serde_json::to_vec_pretty(cfg).map_err(|e| format!("序列化 LOL 工具配置失败：{e}"))?;
-    crate::atomic_write(path, &bytes, false).map_err(|e| format!("保存 LOL 工具配置失败：{e}"))
+    crate::atomic_write(path, &bytes, true).map_err(|e| format!("保存 LOL 工具配置失败：{e}"))?;
+    let bak = backup_config_path(path);
+    if let Err(e) = crate::atomic_write(&bak, &bytes, true) {
+        crate::log("lol", "LOL 工具热备配置写入失败", &e.to_string(), false);
+    }
+    Ok(())
 }
 
 fn load_config() -> LolToolsConfig {
     let _guard = lock_mutex(&CONFIG_LOCK);
-    load_config_from(&config_path())
+    match load_config_checked(&config_path()) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            crate::log("lol", "读取 LOL 工具配置失败", &e, false);
+            LolToolsConfig::default()
+        }
+    }
 }
 
 fn update_config_at<F>(path: &Path, mutate: F) -> Result<LolToolsConfig, String>
@@ -416,19 +525,29 @@ where
     F: FnOnce(&mut LolToolsConfig),
 {
     let _guard = lock_mutex(&CONFIG_LOCK);
-    let mut cfg = load_config_from(path);
+    let mut cfg = match load_config_checked(path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            if path.exists() {
+                let _ = fs::copy(path, corrupt_config_path(path));
+            }
+            crate::log("lol", "LOL 工具配置异常并已备份", &err, false);
+            LolToolsConfig::default()
+        }
+    };
     mutate(&mut cfg);
     save_config_to(path, &cfg)?;
     Ok(cfg)
 }
 
 /// 在 CONFIG_LOCK 内重新读盘并仅更新 `champions_cache`，绝不覆写并发修改的优先队列或策略开关。
+/// 若主文件与热备均不可读或损坏，必须放弃写入，避免以空队列覆盖原有磁盘配置。
 fn update_champions_cache_at(
     path: &Path,
     new_cache: Vec<CachedChampion>,
 ) -> Result<LolToolsConfig, String> {
     let _guard = lock_mutex(&CONFIG_LOCK);
-    let mut cfg = load_config_from(path);
+    let mut cfg = load_config_checked(path)?;
     if !new_cache.is_empty() && cfg.champions_cache != new_cache {
         cfg.champions_cache = new_cache;
         save_config_to(path, &cfg)?;
@@ -1794,8 +1913,17 @@ async fn wait_retry_countdown(
 }
 
 #[tauri::command]
+pub async fn lol_tools_get_config() -> Result<LolToolsConfig, String> {
+    tokio::task::spawn_blocking(load_config)
+        .await
+        .map_err(|e| format!("读取 LOL 工具配置线程异常：{e}"))
+}
+
+#[tauri::command]
 pub async fn lol_tools_snapshot() -> Result<LolToolsSnapshot, String> {
-    let cfg = load_config();
+    let cfg = tokio::task::spawn_blocking(load_config)
+        .await
+        .unwrap_or_else(|_| load_config());
     let running_task = lock_mutex(&TASK_STATE).clone();
     let Ok(client) = LcuClient::connect_async().await else {
         let champions = cfg
@@ -1856,12 +1984,17 @@ pub async fn lol_tools_snapshot() -> Result<LolToolsSnapshot, String> {
                     be_price: c.be_price,
                 })
                 .collect();
-            let updated_cfg =
-                update_champions_cache_at(&config_path(), new_cache).unwrap_or_else(|_| load_config());
+            let updated_cfg = tokio::task::spawn_blocking(move || {
+                update_champions_cache_at(&config_path(), new_cache).unwrap_or_else(|_| load_config())
+            })
+            .await
+            .unwrap_or_else(|_| load_config());
             (list, None, updated_cfg)
         }
         Err(e) => {
-            let latest = load_config();
+            let latest = tokio::task::spawn_blocking(load_config)
+                .await
+                .unwrap_or_else(|_| load_config());
             let fallback = latest
                 .champions_cache
                 .iter()
@@ -1919,19 +2052,23 @@ pub async fn lol_tools_snapshot() -> Result<LolToolsSnapshot, String> {
 }
 
 #[tauri::command]
-pub fn lol_tools_save_config(
+pub async fn lol_tools_save_config(
     priority_champions: Vec<i32>,
     fill_cheapest_after_priority: bool,
     stop_on_unaffordable_priority: Option<bool>,
 ) -> Result<(), String> {
-    update_config_at(&config_path(), |cfg| {
-        cfg.priority_champions = normalize_priority_ids(priority_champions);
-        cfg.fill_cheapest_after_priority = fill_cheapest_after_priority;
-        if let Some(stop_flag) = stop_on_unaffordable_priority {
-            cfg.stop_on_unaffordable_priority = stop_flag;
-        }
-    })?;
-    Ok(())
+    tokio::task::spawn_blocking(move || {
+        update_config_at(&config_path(), |cfg| {
+            cfg.priority_champions = normalize_priority_ids(priority_champions);
+            cfg.fill_cheapest_after_priority = fill_cheapest_after_priority;
+            if let Some(stop_flag) = stop_on_unaffordable_priority {
+                cfg.stop_on_unaffordable_priority = stop_flag;
+            }
+        })?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("保存 LOL 工具配置线程异常：{e}"))?
 }
 
 #[tauri::command]
@@ -3860,5 +3997,83 @@ mod tests {
             assert_eq!(res, None);
             TASK_CANCEL.store(false, Ordering::SeqCst);
         });
+    }
+
+    #[test]
+    fn config_persistence_creates_backup_recovers_corruption_and_handles_bom() {
+        let dir =
+            std::env::temp_dir().join(format!("gameready-lol-tools-persist-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lol_tools.json");
+        let bak = backup_config_path(&path);
+
+        let expected_order = vec![67, 85, 119, 126, 110, 498];
+        let cfg = LolToolsConfig {
+            priority_champions: expected_order.clone(),
+            fill_cheapest_after_priority: false,
+            stop_on_unaffordable_priority: true,
+            champions_cache: vec![CachedChampion {
+                id: 67,
+                name: "暗夜猎手 薇恩".into(),
+                tags: vec!["marksman".into()],
+                be_price: 3150,
+            }],
+        };
+        save_config_to(&path, &cfg).unwrap();
+        assert!(path.exists());
+        assert!(bak.exists());
+
+        // 1. 多次读取必须保持精确顺序
+        for _ in 0..3 {
+            let loaded = load_config_checked(&path).unwrap();
+            assert_eq!(loaded.priority_champions, expected_order);
+            assert!(!loaded.fill_cheapest_after_priority);
+            assert!(loaded.stop_on_unaffordable_priority);
+        }
+
+        // 2. 模拟主文件异常截断/0 字节损坏：应自动从 .bak 恢复并写回主文件
+        fs::write(&path, b"").unwrap();
+        let recovered = load_config_checked(&path).unwrap();
+        assert_eq!(recovered.priority_champions, expected_order);
+        assert!(corrupt_config_path(&path).exists());
+        assert_eq!(
+            parse_config_bytes(&fs::read(&path).unwrap())
+                .unwrap()
+                .priority_champions,
+            expected_order
+        );
+
+        // 3. 模拟主文件被删除：从 .bak 恢复
+        fs::remove_file(&path).unwrap();
+        let recovered_missing = load_config_checked(&path).unwrap();
+        assert_eq!(recovered_missing.priority_champions, expected_order);
+        assert!(path.exists());
+
+        // 4. 模拟主文件与 .bak 均损坏：update_champions_cache_at 必须返回 Err 且保留主文件不被空队列覆写
+        let broken_payload = br#"{"priority_champions":[67,85],"broken"#;
+        fs::write(&path, broken_payload).unwrap();
+        fs::write(&bak, b"{corrupt").unwrap();
+        let cache_res = update_champions_cache_at(
+            &path,
+            vec![CachedChampion {
+                id: 1,
+                name: "黑暗之女 安妮".into(),
+                tags: vec![],
+                be_price: 450,
+            }],
+        );
+        assert!(cache_res.is_err());
+        assert_eq!(fs::read(&path).unwrap(), broken_payload);
+
+        // 5. 带 UTF-8 BOM 的配置文件应正常解析不丢失队列
+        let _ = fs::remove_file(&bak);
+        let json_bytes = serde_json::to_vec_pretty(&cfg).unwrap();
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(&json_bytes);
+        fs::write(&path, &with_bom).unwrap();
+        let bom_loaded = load_config_checked(&path).unwrap();
+        assert_eq!(bom_loaded.priority_champions, expected_order);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
