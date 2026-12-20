@@ -34,6 +34,9 @@ static TASK_CANCEL_NOTIFY: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::
 static TASK_STATE: LazyLock<Mutex<Option<LolToolProgress>>> = LazyLock::new(|| Mutex::new(None));
 static ACTIVE_APP: LazyLock<Mutex<Option<AppHandle>>> = LazyLock::new(|| Mutex::new(None));
 static CONFIG_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static LCU_CREDS_CACHE: LazyLock<Mutex<Option<(LcuCredentials, Instant)>>> =
+    LazyLock::new(|| Mutex::new(None));
+const LCU_CREDS_CACHE_TTL: Duration = Duration::from_secs(10);
 
 static LCU_READ_HTTP: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
     reqwest::Client::builder()
@@ -1137,6 +1140,49 @@ fn push_failure_reason(reasons: &mut Vec<String>, reason: String) {
     }
 }
 
+fn cache_lcu_creds(creds: &LcuCredentials) {
+    *lock_mutex(&LCU_CREDS_CACHE) = Some((creds.clone(), Instant::now()));
+}
+
+fn clear_lcu_creds_cache() {
+    *lock_mutex(&LCU_CREDS_CACHE) = None;
+}
+
+fn get_cached_lcu_creds() -> Option<LcuCredentials> {
+    let guard = lock_mutex(&LCU_CREDS_CACHE);
+    if let Some((creds, at)) = guard.as_ref() {
+        if at.elapsed() < LCU_CREDS_CACHE_TTL {
+            return Some(creds.clone());
+        }
+    }
+    None
+}
+
+fn parse_icon_champion_id(path: &str) -> Option<i32> {
+    let trimmed = path.strip_prefix('/')?;
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..")
+    {
+        return None;
+    }
+    let digits = trimmed.strip_suffix(".png").unwrap_or(trimmed);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let id = digits.parse::<i32>().ok()?;
+    (id > 0).then_some(id)
+}
+
+fn is_valid_png(bytes: &[u8]) -> bool {
+    const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    bytes.len() >= PNG_MAGIC.len() && bytes[..PNG_MAGIC.len()] == PNG_MAGIC
+}
+
+fn champion_icon_cache_path(id: i32) -> PathBuf {
+    crate::data_dir()
+        .join("champion-icons")
+        .join(format!("{id}.png"))
+}
+
 struct LcuClient {
     read_http: reqwest::Client,
     write_http: reqwest::Client,
@@ -1149,7 +1195,43 @@ impl LcuClient {
         let creds = discover_lcu_async()
             .await
             .ok_or_else(|| "未检测到已登录的 LOL 客户端（LeagueClientUx.exe）".to_string())?;
+        cache_lcu_creds(&creds);
         Self::from_creds(creds)
+    }
+
+    async fn connect_cached_async() -> Result<Self, String> {
+        if let Some(creds) = get_cached_lcu_creds() {
+            return Self::from_creds(creds);
+        }
+        Self::connect_async().await
+    }
+
+    async fn champion_icon_bytes(&self, id: i32) -> Option<Vec<u8>> {
+        let url = format!("{}/lol-game-data/assets/v1/champion-icons/{id}.png", self.base);
+        let resp = match self
+            .read_http
+            .get(url)
+            .header("Authorization", &self.auth)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                clear_lcu_creds_cache();
+                return None;
+            }
+        };
+        let status = resp.status();
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            clear_lcu_creds_cache();
+            return None;
+        }
+        if !status.is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        let vec = bytes.to_vec();
+        is_valid_png(&vec).then_some(vec)
     }
 
     fn from_creds(creds: LcuCredentials) -> Result<Self, String> {
@@ -3311,6 +3393,77 @@ pub async fn lol_tools_disenchant_oe(
     Ok(result)
 }
 
+fn respond_icon_bytes(
+    responder: tauri::UriSchemeResponder,
+    status: u16,
+    content_type: &str,
+    cache_control: &str,
+    body: Vec<u8>,
+) {
+    let resp = tauri::http::Response::builder()
+        .status(status)
+        .header("Content-Type", content_type)
+        .header("Cache-Control", cache_control)
+        .header("Access-Control-Allow-Origin", "*")
+        .body(body)
+        .unwrap_or_else(|_| {
+            tauri::http::Response::builder()
+                .status(500)
+                .body(Vec::new())
+                .expect("empty 500 response")
+        });
+    responder.respond(resp);
+}
+
+async fn fetch_or_cache_champion_icon(id: i32) -> Option<Vec<u8>> {
+    let cache_path = champion_icon_cache_path(id);
+    let read_path = cache_path.clone();
+    if let Ok(Some(cached)) = tokio::task::spawn_blocking(move || {
+        let bytes = fs::read(read_path).ok()?;
+        is_valid_png(&bytes).then_some(bytes)
+    })
+    .await
+    {
+        return Some(cached);
+    }
+
+    let client = LcuClient::connect_cached_async().await.ok()?;
+    let bytes = client.champion_icon_bytes(id).await?;
+    let to_write = bytes.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::atomic_write(&cache_path, &to_write, false);
+    })
+    .await;
+    Some(bytes)
+}
+
+pub fn handle_icon_protocol<R: tauri::Runtime>(
+    _ctx: tauri::UriSchemeContext<'_, R>,
+    request: tauri::http::Request<Vec<u8>>,
+    responder: tauri::UriSchemeResponder,
+) {
+    let Some(id) = parse_icon_champion_id(request.uri().path()) else {
+        respond_icon_bytes(responder, 400, "text/plain; charset=utf-8", "no-store", Vec::new());
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        match fetch_or_cache_champion_icon(id).await {
+            Some(bytes) => {
+                respond_icon_bytes(
+                    responder,
+                    200,
+                    "image/png",
+                    "public, max-age=86400",
+                    bytes,
+                );
+            }
+            None => {
+                respond_icon_bytes(responder, 404, "text/plain; charset=utf-8", "no-store", Vec::new());
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4075,5 +4228,26 @@ mod tests {
         assert_eq!(bom_loaded.priority_champions, expected_order);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parses_icon_champion_id_and_validates_png_header() {
+        assert_eq!(parse_icon_champion_id("/119.png"), Some(119));
+        assert_eq!(parse_icon_champion_id("/1"), Some(1));
+        assert_eq!(parse_icon_champion_id("/910.png"), Some(910));
+
+        assert_eq!(parse_icon_champion_id("/0.png"), None);
+        assert_eq!(parse_icon_champion_id("/-5.png"), None);
+        assert_eq!(parse_icon_champion_id("/../1.png"), None);
+        assert_eq!(parse_icon_champion_id("/sub/1.png"), None);
+        assert_eq!(parse_icon_champion_id("/abc.png"), None);
+        assert_eq!(parse_icon_champion_id("/"), None);
+        assert_eq!(parse_icon_champion_id(""), None);
+        assert_eq!(parse_icon_champion_id("/119.jpg"), None);
+
+        assert!(is_valid_png(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00]));
+        assert!(!is_valid_png(&[0x89, 0x50, 0x4E, 0x47]));
+        assert!(!is_valid_png(b"<html>404</html>"));
+        assert!(!is_valid_png(&[]));
     }
 }

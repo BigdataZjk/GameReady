@@ -382,6 +382,7 @@ fn main() {
 
     // ② 进入 Tauri 主界面（同进程，无需重启）
     let app = tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("gricon", lol_tools::handle_icon_protocol)
         // 单实例（防多开）：二次启动 exe 时不新建实例，直接唤起已有主窗口。
         // single-instance 必须最先注册
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {

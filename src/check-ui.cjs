@@ -1648,12 +1648,27 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     assert.equal(await page.evaluate(() => ltCharPinyin('蝙')), 'bian');
     assert.equal(await page.evaluate(() => shortChampName({ name: 'Lee Sin' })), 'Lee Sin');
     assert.equal(await page.evaluate(() => shortChampName({ name: '疾风剑豪 亚索' })), '亚索');
-    // 校验优先队列行 4 枚微按钮为清晰 12x12 内联矢量 SVG
+    // 校验优先队列行含 24x24 小头像与 4 枚 12x12 内联矢量 SVG 微按钮
+    assert.equal(await page.locator('#ltPriorityList .lt-prio-item').first().locator('.lt-prio-ava').count(), 1);
     assert.equal(await page.locator('#ltPriorityList .lt-prio-item').first().locator('.lt-mini-btns button svg').count(), 4);
     await page.locator('#ltOpenPicker').click();
     await page.locator('#ltPickerDrawer').waitFor({ state: 'visible' });
     assert.equal(await page.locator('#ltChampCandidates').evaluate(n => n.scrollWidth <= n.clientWidth), true);
-    assert.equal(await page.locator('#ltChampCandidates').evaluate(n => getComputedStyle(n).gridTemplateColumns.split(' ').length), 2);
+    const avatarGrid = await page.locator('#ltChampCandidates').evaluate(n => {
+      const cols = getComputedStyle(n).gridTemplateColumns.trim().split(/\s+/).filter(Boolean).length;
+      const first = n.querySelector('.lt-cand');
+      const rect = first ? first.getBoundingClientRect() : null;
+      return {
+        cols,
+        isSquare: rect ? Math.abs(rect.width - rect.height) <= 2 : false,
+        hasImg: !!(first && first.querySelector('.lt-ava-img')),
+        hasFallback: !!(first && first.querySelector('.lt-ava-fb')),
+      };
+    });
+    assert.ok(avatarGrid.cols >= 5, `Expected compact square icon grid (>= 5 cols at 480px), got ${avatarGrid.cols}`);
+    assert.equal(avatarGrid.isSquare, true, 'Candidate avatar card must be square');
+    assert.equal(avatarGrid.hasImg, true, 'Candidate avatar card must render icon img');
+    assert.equal(avatarGrid.hasFallback, true, 'Candidate avatar card must provide offline fallback');
     // 多价格档位时筛选条保持单行紧凑横滑（高 <= 26px）且不撑破抽屉
     const filterRowMetrics = await page.evaluate(() => {
       const drawer = document.querySelector('#ltPickerDrawer');
@@ -1782,7 +1797,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     assert.equal(await page.locator('#ltProgressFill').evaluate(n => n.style.width), '0%');
     await page.locator('#ltDismissResultBtn').click();
     await page.evaluate(() => { window.backupFixture.failLolTask = false; });
-    console.log('PASS LOL tools full flow: dual-viewport layout, 3-state conn, budget sandbox, statstone guard, 2-col dynamic picker, dedup, stop lock, receipt card & error cleanup');
+    console.log('PASS LOL tools full flow: dual-viewport layout, 3-state conn, budget sandbox, statstone guard, avatar-grid dynamic picker, dedup, stop lock, receipt card & error cleanup');
 
     // 3b. 持久化专项：启动未加载锁定不覆写空队列 + 本地配置秒恢复顺序 + 飞行期刷新等待 + 关闭窗口前强制 flush
     const persistPage = await browser.newPage({ viewport: { width: 480, height: 660 } });
