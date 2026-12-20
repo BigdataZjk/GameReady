@@ -4730,6 +4730,7 @@ function renderLolProgressCard(p){
     stopBtn.textContent = isStopping ? '正在停止…' : '停止';
     dismissBtn.hidden = true;
     failWrap.hidden = true;
+    failWrap.open = false;
 
     const curParts = [];
     if(p.current_item) curParts.push(`当前：${p.current_item}`);
@@ -4768,14 +4769,17 @@ function renderLolProgressCard(p){
     if(reasons.length){
       failSum.textContent = `失败明细 (${reasons.length})`;
       failList.innerHTML = reasons.map(r => `<li>${esc(r)}</li>`).join('');
+      failWrap.open = reasons.length <= 3;
     } else {
       failList.innerHTML = '';
+      failWrap.open = false;
     }
     fillEl.style.width = res.status === 'error' && !res.hasPartial ? '0%' : '100%';
     return;
   }
 
   box.hidden = true;
+  failWrap.open = false;
   fillEl.style.width = '0%';
 }
 

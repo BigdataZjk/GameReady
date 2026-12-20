@@ -2346,6 +2346,23 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
       window.backupFixture.failLolStop = false;
       applyLolToolsProgress({ run_id: 10001, running: false, finished: true, cancelled: true, done: 3, total: 10, succeeded: 3, failed: 0, message: '已停止' });
     });
+    // v0.1.33：1~3 条失败原因自动展开，>3 条默认折叠
+    await page.evaluate(() => {
+      applyLolToolsProgress({
+        run_id: 10002, running: false, finished: true, done: 1, total: 1, succeeded: 0, failed: 1,
+        message: '分解失败：共 1 件未能分解',
+        failure_reasons: ['封魔剑魂：客户端拒绝了此次战利品操作']
+      });
+    });
+    assert.equal(await page.locator('#ltProgressFailures').evaluate(n => n.open), true, '1-3 failure reasons must auto-expand');
+    await page.evaluate(() => {
+      applyLolToolsProgress({
+        run_id: 10003, running: false, finished: true, done: 4, total: 4, succeeded: 0, failed: 4,
+        message: '分解失败：共 4 件未能分解',
+        failure_reasons: ['A：失败', 'B：失败', 'C：失败', 'D：失败']
+      });
+    });
+    assert.equal(await page.locator('#ltProgressFailures').evaluate(n => n.open), false, '>3 failure reasons must stay collapsed');
     console.log('PASS v0.1.32 regressions: rail drag eatClick, soft recognize tint, portable name dedup, IME guard, cover badge reset, concurrent settings rollback, log clamp/kbd copy, LOL pinyin/iconEpoch/disconnect/late-event/stop-recovery');
 
     await page.evaluate(()=>{

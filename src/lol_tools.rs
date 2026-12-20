@@ -51,8 +51,11 @@ static LCU_DISCOVER_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 static ICON_INFLIGHT: LazyLock<Mutex<HashMap<i32, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static DISENCHANT_CAPABILITY_CACHE: LazyLock<Mutex<HashMap<String, (Instant, bool)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 const LCU_CREDS_CACHE_TTL: Duration = Duration::from_secs(10);
 const LCU_OFFLINE_CACHE_TTL: Duration = Duration::from_millis(2500);
+const DISENCHANT_CACHE_TTL: Duration = Duration::from_secs(120);
 
 static LCU_READ_HTTP: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
     reqwest::Client::builder()
@@ -292,6 +295,9 @@ struct CatalogChampionItem {
 struct LootItem {
     #[serde(default, deserialize_with = "null_default")]
     loot_id: String,
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "null_default")]
+    loot_name: String,
     #[serde(rename = "type", default, deserialize_with = "null_default")]
     loot_type: String,
     #[serde(default, deserialize_with = "null_default")]
@@ -301,7 +307,11 @@ struct LootItem {
     #[serde(default, deserialize_with = "null_default")]
     disenchant_recipe_name: String,
     #[serde(default, deserialize_with = "null_default")]
+    disenchant_status: String,
+    #[serde(default, deserialize_with = "null_default")]
     disenchant_value: u64,
+    #[serde(default, deserialize_with = "null_default")]
+    item_status: String,
     #[serde(default, deserialize_with = "null_default")]
     localized_name: String,
     #[serde(default, deserialize_with = "null_default")]
@@ -310,9 +320,31 @@ struct LootItem {
     tags: Vec<String>,
     #[serde(default, deserialize_with = "null_default")]
     display_categories: String,
-    #[allow(dead_code)]
     #[serde(default, deserialize_with = "null_default")]
     redeemable_status: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LootContextMenuItem {
+    #[serde(default, deserialize_with = "null_default")]
+    action_type: String,
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "null_default")]
+    name: String,
+    #[serde(default, deserialize_with = "null_default")]
+    recipe_name: String,
+    #[serde(default, deserialize_with = "null_default")]
+    enabled: bool,
+    #[serde(default, deserialize_with = "null_default")]
+    essence_type: String,
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "null_default")]
+    essence_value: u64,
+    #[serde(default, deserialize_with = "null_default")]
+    required_others: String,
+    #[serde(default, deserialize_with = "null_default")]
+    required_others_count: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -375,6 +407,7 @@ struct LcuWriteError {
     status: Option<u16>,
     error_code: Option<String>,
     message: String,
+    raw_detail: Option<String>,
 }
 
 impl LcuWriteError {
@@ -389,8 +422,14 @@ impl LcuWriteError {
             .filter(|c| !c.is_empty())
             .map(|c| format!(" [{c}]"))
             .unwrap_or_default();
+        let raw_part = self
+            .raw_detail
+            .as_deref()
+            .filter(|r| !r.is_empty() && *r != self.message)
+            .map(|r| format!(" | 原始：{r}"))
+            .unwrap_or_default();
         format!(
-            "{status_part}{code_part}：{}（尝试 {attempts} 次，耗时 {rtt_ms}ms）",
+            "{status_part}{code_part}：{}{raw_part}（尝试 {attempts} 次，耗时 {rtt_ms}ms）",
             self.message
         )
     }
@@ -858,6 +897,33 @@ fn is_already_owned_code(code: &str) -> bool {
     matches!(upper.as_str(), "ALREADY_OWNED" | "ITEM_ALREADY_OWNED")
 }
 
+fn is_deterministic_loot_or_client_error(code: &str, msg: &str) -> bool {
+    let msg_up = msg.trim().to_ascii_uppercase();
+    let code_up = code.trim().to_ascii_uppercase();
+    if [
+        "CLIENT_ERROR",
+        "INVALID_RECIPE",
+        "LOOT_NOT_FOUND",
+        "NOT_DISENCHANTABLE",
+        "RECIPE_NOT_FOUND",
+        "CANNOT_DISENCHANT",
+    ]
+    .iter()
+    .any(|kw| msg_up.contains(kw))
+    {
+        return true;
+    }
+    matches!(
+        code_up.as_str(),
+        "CLIENT_ERROR"
+            | "INVALID_RECIPE"
+            | "LOOT_NOT_FOUND"
+            | "NOT_DISENCHANTABLE"
+            | "RECIPE_NOT_FOUND"
+            | "CANNOT_DISENCHANT"
+    )
+}
+
 fn translate_purchase_error(code: &str, fallback_msg: &str) -> String {
     let upper = code.trim().to_ascii_uppercase();
     let translated = match upper.as_str() {
@@ -906,6 +972,7 @@ fn classify_transport_error(is_timeout: bool, is_connect: bool, detail: &str) ->
             status: None,
             error_code: Some("CONNECTION_REFUSED".into()),
             message: "LOL 客户端连接被拒绝（客户端可能已退出或重启）".into(),
+            raw_detail: None,
         };
     }
     if is_timeout {
@@ -914,6 +981,7 @@ fn classify_transport_error(is_timeout: bool, is_connect: bool, detail: &str) ->
             status: None,
             error_code: Some("TIMEOUT".into()),
             message: "请求超时，商店响应过慢".into(),
+            raw_detail: None,
         };
     }
     if is_connect {
@@ -922,6 +990,7 @@ fn classify_transport_error(is_timeout: bool, is_connect: bool, detail: &str) ->
             status: None,
             error_code: Some("CONNECT_ERROR".into()),
             message: "本地客户端连接波动".into(),
+            raw_detail: None,
         };
     }
     LcuWriteError {
@@ -929,6 +998,7 @@ fn classify_transport_error(is_timeout: bool, is_connect: bool, detail: &str) ->
         status: None,
         error_code: Some("NETWORK_ERROR".into()),
         message: "本地客户端通信中断".into(),
+        raw_detail: None,
     }
 }
 
@@ -943,10 +1013,28 @@ fn classify_http_error(
             status: Some(status),
             error_code: error_code.map(|s| s.to_string()),
             message: format!("LOL 客户端认证失效（HTTP {status}，请确认客户端已登录）"),
+            raw_detail: None,
         };
     }
     let code_str = error_code.unwrap_or("").trim();
     let msg_str = raw_msg.unwrap_or("").trim();
+    if is_deterministic_loot_or_client_error(code_str, msg_str) {
+        return LcuWriteError {
+            kind: LcuErrorKind::Rejected,
+            status: Some(status),
+            error_code: if code_str.is_empty() {
+                None
+            } else {
+                Some(code_str.to_string())
+            },
+            message: "客户端拒绝了此次战利品操作（该项可能不可分解或背包状态未同步）".to_string(),
+            raw_detail: if msg_str.is_empty() {
+                None
+            } else {
+                Some(truncate_reason(msg_str, 180))
+            },
+        };
+    }
     let retryable =
         status == 429 || (500..=599).contains(&status) || is_retryable_error_code(code_str);
     let translated = if !code_str.is_empty() {
@@ -973,6 +1061,7 @@ fn classify_http_error(
             Some(code_str.to_string())
         },
         message: translated,
+        raw_detail: None,
     }
 }
 
@@ -1032,6 +1121,7 @@ fn evaluate_purchase_response(status: u16, body: &str) -> PurchaseEvalOutcome {
                     status: Some(status),
                     error_code: code,
                     message,
+                    raw_detail: None,
                 });
             }
         }
@@ -1057,6 +1147,7 @@ fn evaluate_purchase_response(status: u16, body: &str) -> PurchaseEvalOutcome {
                 status: Some(status),
                 error_code: top_code,
                 message,
+                raw_detail: None,
             });
         }
         let has_non_empty_tx = val
@@ -1083,6 +1174,7 @@ fn evaluate_purchase_response(status: u16, body: &str) -> PurchaseEvalOutcome {
                     status: Some(status),
                     error_code: None,
                     message: translate_purchase_error("", &msg),
+                    raw_detail: None,
                 });
             }
         }
@@ -1274,6 +1366,39 @@ fn cache_lcu_creds(creds: &LcuCredentials) {
 fn clear_lcu_creds_cache() {
     *lock_mutex(&LCU_CREDS_CACHE) = None;
     *lock_mutex(&LCU_OFFLINE_CACHE) = None;
+    lock_mutex(&DISENCHANT_CAPABILITY_CACHE).clear();
+}
+
+fn disenchant_cache_key(item: &LootItem) -> String {
+    format!(
+        "{}|{}|{}|{}|{}",
+        item.loot_id.trim(),
+        item.disenchant_status.trim(),
+        item.item_status.trim(),
+        item.redeemable_status.trim(),
+        item.disenchant_recipe_name.trim()
+    )
+}
+
+fn get_cached_disenchant_cap(item: &LootItem) -> Option<bool> {
+    let key = disenchant_cache_key(item);
+    let mut cache = lock_mutex(&DISENCHANT_CAPABILITY_CACHE);
+    if let Some((at, allowed)) = cache.get(&key).copied() {
+        if at.elapsed() < DISENCHANT_CACHE_TTL {
+            return Some(allowed);
+        }
+        cache.remove(&key);
+    }
+    None
+}
+
+fn set_cached_disenchant_cap(item: &LootItem, allowed: bool) {
+    let key = disenchant_cache_key(item);
+    let mut cache = lock_mutex(&DISENCHANT_CAPABILITY_CACHE);
+    if cache.len() >= 512 {
+        cache.retain(|_, (at, _)| at.elapsed() < DISENCHANT_CACHE_TTL);
+    }
+    cache.insert(key, (Instant::now(), allowed));
 }
 
 fn mark_lcu_offline() {
@@ -1458,6 +1583,7 @@ impl LcuClient {
             status: None,
             error_code: Some("SERIALIZE_ERROR".into()),
             message: format!("序列化请求失败：{e}"),
+            raw_detail: None,
         })?;
         let start = Instant::now();
         let resp = self
@@ -1534,6 +1660,30 @@ impl LcuClient {
     async fn loot_recipes(&self, loot_id: &str) -> Result<Vec<LootRecipe>, String> {
         self.get_json(&format!("/lol-loot/v1/recipes/initial-item/{loot_id}"))
             .await
+    }
+
+    async fn loot_context_menu(&self, loot_id: &str) -> Result<Vec<LootContextMenuItem>, String> {
+        self.get_json(&format!("/lol-loot/v1/player-loot/{loot_id}/context-menu"))
+            .await
+    }
+
+    async fn refresh_player_loot_force(&self) -> Result<(), String> {
+        match self
+            .post_write_raw("/lol-loot/v1/refresh?force=true", &serde_json::json!({}))
+            .await
+        {
+            Ok((status, body, _)) => {
+                if (200..300).contains(&status) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "强制刷新战利品失败（HTTP {status}）：{}",
+                        truncate_reason(body.trim(), 80)
+                    ))
+                }
+            }
+            Err(e) => Err(e.message),
+        }
     }
 
     /// 强制仅使用蓝色精萃（currencyType = "IP"）购买单个英雄，绝不触碰点券（RP）。
@@ -1743,6 +1893,16 @@ fn can_disenchant_common(item: &LootItem) -> bool {
     if item.count == 0 || item.disenchant_value == 0 || !has_valid_loot_id(item) {
         return false;
     }
+    let ds = item.disenchant_status.trim().to_ascii_uppercase();
+    if !ds.is_empty()
+        && (ds == "NONE"
+            || ds.contains("CANNOT")
+            || ds.contains("DISABLED")
+            || ds.contains("LOCKED")
+            || ds.contains("NOT_"))
+    {
+        return false;
+    }
     if has_tag(&item.tags, "nodisenchant") {
         return false;
     }
@@ -1791,14 +1951,15 @@ fn is_oe_disenchantable_with_opts(item: &LootItem, skip_statstones: bool) -> boo
     is_oe_disenchantable(item) && !(skip_statstones && is_statstone_shard(item))
 }
 
-fn summarize_loot(loot: &[LootItem]) -> LootSummary {
+fn summarize_loot_filtered(loot: &[LootItem], blocked_keys: &HashSet<String>) -> LootSummary {
     let mut s = LootSummary::default();
     for item in loot {
         let count = item.count as usize;
         if is_champion_capsule(item) {
             s.be_capsule_count += count;
         }
-        if is_be_disenchantable(item) {
+        let blocked = blocked_keys.contains(&disenchant_cache_key(item));
+        if !blocked && is_be_disenchantable(item) {
             s.be_loot_count += count;
             s.be_expected_essence += item.disenchant_value.saturating_mul(item.count as u64);
             let lt = item.loot_type.to_ascii_uppercase();
@@ -1808,7 +1969,7 @@ fn summarize_loot(loot: &[LootItem]) -> LootSummary {
                 s.be_perm_count += count;
             }
         }
-        if is_oe_disenchantable(item) {
+        if !blocked && is_oe_disenchantable(item) {
             let val = item.disenchant_value.saturating_mul(item.count as u64);
             s.oe_loot_count += count;
             s.oe_expected_essence += val;
@@ -1825,6 +1986,11 @@ fn summarize_loot(loot: &[LootItem]) -> LootSummary {
         }
     }
     s
+}
+
+#[cfg(test)]
+fn summarize_loot(loot: &[LootItem]) -> LootSummary {
+    summarize_loot_filtered(loot, &HashSet::new())
 }
 
 #[derive(Debug, Clone)]
@@ -1925,45 +2091,273 @@ fn plan_champion_candidates(
     plan_affordable_champions(champions, priority_ids, fill_cheapest, false, u64::MAX).to_buy
 }
 
+fn is_single_item_disenchant_recipe(r: &LootRecipe, loot_id: &str) -> bool {
+    if r.recipe_name.trim().is_empty() {
+        return false;
+    }
+    if r.slots.is_empty() {
+        return true;
+    }
+    if r.slots.len() != 1 {
+        return false;
+    }
+    let slot = &r.slots[0];
+    if slot.quantity > 1 {
+        return false;
+    }
+    slot.loot_ids.is_empty()
+        || slot
+            .loot_ids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(loot_id))
+}
+
 fn select_disenchant_recipe(
     recipes: &[LootRecipe],
     target_currency: &str,
+    loot_id: &str,
     fallback_type: &str,
+    allow_type_fallback: bool,
 ) -> Option<String> {
     if let Some(r) = recipes.iter().find(|r| {
         r.recipe_type.eq_ignore_ascii_case("DISENCHANT")
+            && is_single_item_disenchant_recipe(r, loot_id)
             && r.outputs
                 .iter()
                 .any(|o| o.loot_name.eq_ignore_ascii_case(target_currency))
     }) {
-        if !r.recipe_name.trim().is_empty() {
-            return Some(r.recipe_name.clone());
-        }
+        return Some(r.recipe_name.clone());
     }
-    if let Some(r) = recipes
-        .iter()
-        .find(|r| r.recipe_type.eq_ignore_ascii_case("DISENCHANT"))
-    {
-        if !r.recipe_name.trim().is_empty() {
-            return Some(r.recipe_name.clone());
-        }
+    if let Some(r) = recipes.iter().find(|r| {
+        r.recipe_type.eq_ignore_ascii_case("DISENCHANT")
+            && is_single_item_disenchant_recipe(r, loot_id)
+    }) {
+        return Some(r.recipe_name.clone());
     }
-    if let Some(r) = recipes
-        .iter()
-        .find(|r| r.recipe_name.to_ascii_uppercase().contains("DISENCHANT"))
-    {
-        if !r.recipe_name.trim().is_empty() {
-            return Some(r.recipe_name.clone());
-        }
+    if let Some(r) = recipes.iter().find(|r| {
+        r.recipe_name.to_ascii_uppercase().contains("DISENCHANT")
+            && is_single_item_disenchant_recipe(r, loot_id)
+    }) {
+        return Some(r.recipe_name.clone());
     }
-    let clean_type = fallback_type.trim();
-    if !clean_type.is_empty() {
-        if clean_type.eq_ignore_ascii_case("STATSTONE_SHARD") {
-            return Some("STATSTONE_SHARD_DISENCHANT".to_string());
+    if allow_type_fallback {
+        let clean_type = fallback_type.trim();
+        if !clean_type.is_empty() {
+            if clean_type.eq_ignore_ascii_case("STATSTONE_SHARD") {
+                return Some("STATSTONE_SHARD_DISENCHANT".to_string());
+            }
+            return Some(format!("{clean_type}_disenchant"));
         }
-        return Some(format!("{clean_type}_disenchant"));
     }
     None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DisenchantResolution {
+    Ready {
+        primary: String,
+        fallbacks: Vec<String>,
+    },
+    NotDisenchantable(String),
+}
+
+fn is_disenchant_menu_item(entry: &LootContextMenuItem) -> bool {
+    entry.action_type.eq_ignore_ascii_case("DISENCHANT")
+        || entry.recipe_name.to_ascii_uppercase().contains("DISENCHANT")
+}
+
+fn menu_item_needs_no_extras(entry: &LootContextMenuItem) -> bool {
+    entry.required_others.trim().is_empty() && entry.required_others_count == 0
+}
+
+fn push_unique_recipe(list: &mut Vec<String>, primary: &str, candidate: &str) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(primary)
+        || list.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed))
+    {
+        return;
+    }
+    list.push(trimmed.to_string());
+}
+
+fn resolve_disenchant_plan(
+    item: &LootItem,
+    target_currency: &str,
+    menu: Option<&[LootContextMenuItem]>,
+    recipes: Option<&[LootRecipe]>,
+) -> DisenchantResolution {
+    let direct = resolve_direct_disenchant_recipe(item);
+    let recipe_choice = recipes.and_then(|rs| {
+        select_disenchant_recipe(rs, target_currency, &item.loot_id, &item.loot_type, false)
+    });
+
+    if let Some(entries) = menu {
+        if !entries.is_empty() {
+            let disenchant_entries: Vec<&LootContextMenuItem> = entries
+                .iter()
+                .filter(|e| is_disenchant_menu_item(e) && menu_item_needs_no_extras(e))
+                .collect();
+            if disenchant_entries.is_empty() {
+                return DisenchantResolution::NotDisenchantable("该战利品不支持分解".to_string());
+            }
+            let preferred = disenchant_entries
+                .iter()
+                .copied()
+                .find(|e| {
+                    e.enabled
+                        && !e.recipe_name.trim().is_empty()
+                        && (e.essence_type.trim().is_empty()
+                            || e.essence_type.eq_ignore_ascii_case(target_currency))
+                })
+                .or_else(|| {
+                    disenchant_entries
+                        .iter()
+                        .copied()
+                        .find(|e| e.enabled && !e.recipe_name.trim().is_empty())
+                });
+            if let Some(chosen) = preferred {
+                let primary = chosen.recipe_name.trim().to_string();
+                let mut fallbacks = Vec::new();
+                if let Some(ref rc) = recipe_choice {
+                    push_unique_recipe(&mut fallbacks, &primary, rc);
+                }
+                if let Some(ref d) = direct {
+                    push_unique_recipe(&mut fallbacks, &primary, d);
+                }
+                return DisenchantResolution::Ready { primary, fallbacks };
+            }
+            return DisenchantResolution::NotDisenchantable(
+                "客户端右键菜单中该战利品的分解选项处于禁用状态".to_string(),
+            );
+        }
+    }
+
+    if let Some(rs) = recipes {
+        if let Some(primary) =
+            select_disenchant_recipe(rs, target_currency, &item.loot_id, &item.loot_type, false)
+        {
+            let mut fallbacks = Vec::new();
+            if let Some(ref d) = direct {
+                push_unique_recipe(&mut fallbacks, &primary, d);
+            }
+            return DisenchantResolution::Ready { primary, fallbacks };
+        }
+        return DisenchantResolution::NotDisenchantable(
+            "未查询到该战利品的可用分解配方".to_string(),
+        );
+    }
+
+    // 仅当 context-menu 与 recipes 均因接口失败不可用时，才退回直填/类型兜底
+    if let Some(primary) = direct {
+        let mut fallbacks = Vec::new();
+        if let Some(fb) =
+            select_disenchant_recipe(&[], target_currency, &item.loot_id, &item.loot_type, true)
+        {
+            push_unique_recipe(&mut fallbacks, &primary, &fb);
+        }
+        return DisenchantResolution::Ready { primary, fallbacks };
+    }
+    if let Some(primary) =
+        select_disenchant_recipe(&[], target_currency, &item.loot_id, &item.loot_type, true)
+    {
+        return DisenchantResolution::Ready {
+            primary,
+            fallbacks: Vec::new(),
+        };
+    }
+    DisenchantResolution::NotDisenchantable("无可用分解配方".to_string())
+}
+
+fn item_diag_context(item: &LootItem, recipe: &str) -> String {
+    format!(
+        "lootId={} type={} count={} recipe={} disenchantStatus={} itemStatus={} redeemableStatus={}",
+        item.loot_id.trim(),
+        item.loot_type.trim(),
+        item.count,
+        recipe.trim(),
+        item.disenchant_status.trim(),
+        item.item_status.trim(),
+        item.redeemable_status.trim()
+    )
+}
+
+async fn resolve_disenchant_plan_live(
+    client: &LcuClient,
+    item: &LootItem,
+    target_currency: &str,
+    force_fetch_recipes: bool,
+) -> Option<DisenchantResolution> {
+    let menu = run_cancelable(client.loot_context_menu(&item.loot_id)).await?;
+    let menu_ok = menu.ok();
+    let menu_has_enabled = menu_ok.as_deref().is_some_and(|entries| {
+        entries.iter().any(|e| {
+            is_disenchant_menu_item(e)
+                && menu_item_needs_no_extras(e)
+                && e.enabled
+                && !e.recipe_name.trim().is_empty()
+        })
+    });
+    let menu_is_definitive = menu_ok.as_deref().is_some_and(|entries| !entries.is_empty());
+
+    let recipes_ok = if force_fetch_recipes || (!menu_has_enabled && !menu_is_definitive) {
+        let recipes = run_cancelable(client.loot_recipes(&item.loot_id)).await?;
+        recipes.ok()
+    } else {
+        None
+    };
+
+    Some(resolve_disenchant_plan(
+        item,
+        target_currency,
+        menu_ok.as_deref(),
+        recipes_ok.as_deref(),
+    ))
+}
+
+async fn probe_blocked_disenchant_keys(client: &LcuClient, loot: &[LootItem]) -> HashSet<String> {
+    let mut blocked_keys = HashSet::new();
+    let mut seen_ids = HashSet::new();
+    let mut to_probe: Vec<(LootItem, &'static str)> = Vec::new();
+    for item in loot {
+        let target_currency = if is_be_disenchantable(item) {
+            "CURRENCY_champion"
+        } else if is_oe_disenchantable(item) {
+            "CURRENCY_cosmetic"
+        } else {
+            continue;
+        };
+        if let Some(allowed) = get_cached_disenchant_cap(item) {
+            if !allowed {
+                blocked_keys.insert(disenchant_cache_key(item));
+            }
+            continue;
+        }
+        let id_key = item.loot_id.trim().to_ascii_lowercase();
+        if seen_ids.insert(id_key) && to_probe.len() < 8 {
+            to_probe.push((item.clone(), target_currency));
+        }
+    }
+    for (item, currency) in to_probe {
+        let menu = client.loot_context_menu(&item.loot_id).await.ok();
+        let menu_non_empty = menu.as_deref().is_some_and(|entries| !entries.is_empty());
+        let recipes = if menu_non_empty {
+            None
+        } else {
+            client.loot_recipes(&item.loot_id).await.ok()
+        };
+        // 双接口均失败时不写入缓存，避免瞬时网络抖动误屏蔽可分解项
+        if menu.is_none() && recipes.is_none() {
+            continue;
+        }
+        let plan = resolve_disenchant_plan(&item, currency, menu.as_deref(), recipes.as_deref());
+        let allowed = matches!(plan, DisenchantResolution::Ready { .. });
+        set_cached_disenchant_cap(&item, allowed);
+        if !allowed {
+            blocked_keys.insert(disenchant_cache_key(&item));
+        }
+    }
+    blocked_keys
 }
 
 fn resolve_direct_disenchant_recipe(item: &LootItem) -> Option<String> {
@@ -2321,7 +2715,10 @@ pub async fn lol_tools_snapshot() -> Result<LolToolsSnapshot, String> {
     };
 
     let summary = match loot_res {
-        Ok(loot) => summarize_loot(&loot),
+        Ok(loot) => {
+            let blocked_keys = probe_blocked_disenchant_keys(&client, &loot).await;
+            summarize_loot_filtered(&loot, &blocked_keys)
+        }
         Err(_) => LootSummary::default(),
     };
 
@@ -2651,6 +3048,7 @@ pub async fn lol_tools_buy_champions(app: AppHandle) -> Result<LolToolProgress, 
                         status: Some(200),
                         error_code: Some("EMPTY_TRANSACTIONS".into()),
                         message: "商店返回空交易且钱包未扣款".into(),
+                        raw_detail: None,
                     });
                 }
             }
@@ -2873,11 +3271,73 @@ struct DisenchantStats {
     done: usize,
     total: usize,
     succeeded: usize,
+    skipped: usize,
     failed: usize,
     gained: u64,
     cancelled: bool,
     abort_reason: Option<String>,
     failure_reasons: Vec<String>,
+}
+
+fn build_disenchant_summary(
+    essence_name: &str,
+    empty_msg: &str,
+    opened_capsules: usize,
+    succeeded: usize,
+    skipped: usize,
+    skipped_statstones: usize,
+    failed: usize,
+    delta_label: &str,
+    bal_suffix: &str,
+    cancelled: bool,
+    abort_reason: Option<&str>,
+) -> String {
+    let other_skipped = skipped.saturating_sub(skipped_statstones);
+    let mut parts: Vec<String> = Vec::new();
+    if opened_capsules > 0 {
+        parts.push(format!("开启胶囊 {opened_capsules} 个"));
+    }
+    if succeeded > 0 {
+        parts.push(format!("分解 {succeeded} 件"));
+    }
+    if opened_capsules > 0 || succeeded > 0 {
+        parts.push(format!("{delta_label} {essence_name}"));
+    }
+    if failed > 0 {
+        parts.push(format!("失败 {failed}"));
+    }
+    if other_skipped > 0 {
+        parts.push(format!("跳过 {other_skipped} 件不可分解/已失效项"));
+    }
+    if skipped_statstones > 0 {
+        parts.push(format!("已跳过 {skipped_statstones} 件永恒星碑碎片"));
+    }
+
+    if cancelled {
+        if parts.is_empty() {
+            format!("已手动停止任务{bal_suffix}")
+        } else {
+            format!("已手动停止：{}{bal_suffix}", parts.join("，"))
+        }
+    } else if let Some(reason) = abort_reason {
+        if parts.is_empty() {
+            format!("连接异常中止（{reason}）{bal_suffix}")
+        } else {
+            format!("连接异常中止（{reason}）：{}{bal_suffix}", parts.join("，"))
+        }
+    } else if opened_capsules == 0 && succeeded == 0 && failed > 0 {
+        format!("分解失败：共 {failed} 件未能分解{bal_suffix}")
+    } else if opened_capsules == 0 && succeeded == 0 && failed == 0 {
+        if other_skipped > 0 {
+            format!("已同步战利品：跳过 {other_skipped} 件不可分解或已失效项{bal_suffix}")
+        } else if skipped_statstones > 0 {
+            format!("没有其他可分解为{essence_name}的战利品（已跳过 {skipped_statstones} 件永恒星碑碎片）")
+        } else {
+            empty_msg.to_string()
+        }
+    } else {
+        format!("完成：{}{bal_suffix}", parts.join("，"))
+    }
 }
 
 fn loot_display_name(item: &LootItem) -> String {
@@ -2959,6 +3419,7 @@ async fn disenchant_items(
         done: 0,
         total,
         succeeded: 0,
+        skipped: 0,
         failed: 0,
         gained: 0,
         cancelled: false,
@@ -2972,57 +3433,51 @@ async fn disenchant_items(
             break;
         }
         let label = loot_display_name(&item);
-        let recipe_name = if let Some(direct) = resolve_direct_disenchant_recipe(&item) {
-            direct
-        } else {
-            let recipes = match run_cancelable(client.loot_recipes(&item.loot_id)).await {
-                Some(Ok(r)) => r,
-                Some(Err(e)) => {
-                    crate::log("lol", &format!("查询分解配方失败：{label}"), &e, false);
-                    Vec::new()
-                }
-                None => {
-                    stats.cancelled = true;
-                    break;
-                }
-            };
-            match select_disenchant_recipe(&recipes, target_currency, &item.loot_type) {
-                Some(r) => r,
-                None => {
-                    let cnt = item.count as usize;
-                    stats.done += cnt;
-                    stats.failed += cnt;
-                    push_failure_reason(
-                        &mut stats.failure_reasons,
-                        format!("{label}：无可用分解配方"),
-                    );
-                    crate::log(
-                        "lol",
-                        &format!("分解失败（无可用配方）：{label}"),
-                        &item.loot_id,
-                        false,
-                    );
-                    continue;
-                }
+        let Some(plan) = resolve_disenchant_plan_live(client, &item, target_currency, false).await
+        else {
+            stats.cancelled = true;
+            break;
+        };
+        let (mut current_recipe, mut fallback_queue) = match plan {
+            DisenchantResolution::Ready { primary, fallbacks } => (primary, fallbacks),
+            DisenchantResolution::NotDisenchantable(reason) => {
+                set_cached_disenchant_cap(&item, false);
+                let cnt = item.count as usize;
+                stats.done += cnt;
+                stats.skipped += cnt;
+                crate::log(
+                    "lol",
+                    &format!("跳过不可分解战利品：{label}"),
+                    &format!("{} | {reason}", item_diag_context(&item, "")),
+                    false,
+                );
+                continue;
             }
         };
 
-        let mut remaining = item.count;
+        let mut tried_recipes: HashSet<String> = HashSet::new();
+        tried_recipes.insert(current_recipe.to_ascii_lowercase());
+        let mut did_refresh_for_item = false;
+        let mut chunk_cap = DISENCHANT_CHUNK;
+        let mut active_item = item;
+        let mut remaining = active_item.count;
+
         while remaining > 0 {
             if TASK_CANCEL.load(Ordering::SeqCst) {
                 stats.cancelled = true;
                 break;
             }
-            let chunk = remaining.min(DISENCHANT_CHUNK);
-            let mut step_prog = LolToolProgress::new(
-                task,
-                run_id,
-                "disenchanting",
-                format!("正在分解 {label} ×{chunk}（{}/{total}）…", stats.done),
-            );
+            let chunk = remaining.min(chunk_cap);
+            let msg = if chunk > 1 {
+                format!("正在分解 {label} ×{chunk}（{}/{total}）…", stats.done)
+            } else {
+                format!("正在分解 {label}（{}/{total}）…", stats.done)
+            };
+            let mut step_prog = LolToolProgress::new(task, run_id, "disenchanting", msg);
             step_prog.done = stats.done;
             step_prog.total = total;
             step_prog.succeeded = stats.succeeded;
+            step_prog.skipped = stats.skipped;
             step_prog.failed = stats.failed;
             step_prog.essence_delta = stats.gained as i64;
             step_prog.remaining_essence = initial_essence.map(|b| b.saturating_add(stats.gained));
@@ -3034,8 +3489,8 @@ async fn disenchant_items(
                 client,
                 app,
                 &step_prog,
-                &recipe_name,
-                &item.loot_id,
+                &current_recipe,
+                &active_item.loot_id,
                 chunk,
                 &label,
             )
@@ -3045,7 +3500,7 @@ async fn disenchant_items(
                     let c = chunk as usize;
                     stats.done += c;
                     stats.succeeded += c;
-                    stats.gained += item.disenchant_value.saturating_mul(chunk as u64);
+                    stats.gained += active_item.disenchant_value.saturating_mul(chunk as u64);
                     remaining -= chunk;
                 }
                 CraftAttemptOutcome::Cancelled => {
@@ -3053,7 +3508,6 @@ async fn disenchant_items(
                     break;
                 }
                 CraftAttemptOutcome::Err(err, rtt, attempts) => {
-                    let mut skip_outer_sleep = false;
                     if err.kind == LcuErrorKind::Disconnected {
                         clear_lcu_creds_cache();
                         stats.done += 1;
@@ -3065,7 +3519,11 @@ async fn disenchant_items(
                         crate::log(
                             "lol",
                             &format!("{fail_prefix}：{label}"),
-                            &err.log_detail(rtt.as_millis(), attempts),
+                            &format!(
+                                "{} | {}",
+                                item_diag_context(&active_item, &current_recipe),
+                                err.log_detail(rtt.as_millis(), attempts)
+                            ),
                             false,
                         );
                         stats.abort_reason = Some(err.message);
@@ -3073,104 +3531,142 @@ async fn disenchant_items(
                     }
                     if chunk > 1 {
                         // 高堆叠批次失败自动降级为 repeat = 1 逐件分解
-                        skip_outer_sleep = true;
-                        let mut deterministic_reject = false;
+                        chunk_cap = 1;
                         crate::log(
                             "lol",
                             &format!("批量分解降级逐件：{label}（×{chunk}）"),
-                            &err.log_detail(rtt.as_millis(), attempts),
+                            &format!(
+                                "{} | {}",
+                                item_diag_context(&active_item, &current_recipe),
+                                err.log_detail(rtt.as_millis(), attempts)
+                            ),
                             false,
                         );
-                        let mut handled_in_chunk = 0u32;
-                        for _ in 0..chunk {
-                            if TASK_CANCEL.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    if err.kind == LcuErrorKind::Rejected {
+                        // 1. 优先切换未尝试过的权威/备用配方
+                        if let Some(pos) = fallback_queue
+                            .iter()
+                            .position(|r| !tried_recipes.contains(&r.to_ascii_lowercase()))
+                        {
+                            current_recipe = fallback_queue.remove(pos);
+                            tried_recipes.insert(current_recipe.to_ascii_lowercase());
+                            continue;
+                        }
+                        // 2. 每件战利品最多强刷一次 LCU 战利品缓存以自愈幽灵项或旧配方
+                        if !did_refresh_for_item {
+                            did_refresh_for_item = true;
+                            let _ = run_cancelable(client.refresh_player_loot_force()).await;
+                            if sleep_cancelable(Duration::from_millis(250)).await {
                                 stats.cancelled = true;
                                 break;
                             }
-                            let mut single_prog = LolToolProgress::new(
-                                task,
-                                run_id,
-                                "disenchanting",
-                                format!("逐件分解 {label}（{}/{total}）…", stats.done),
-                            );
-                            single_prog.done = stats.done;
-                            single_prog.total = total;
-                            single_prog.succeeded = stats.succeeded;
-                            single_prog.failed = stats.failed;
-                            single_prog.essence_delta = stats.gained as i64;
-                            single_prog.remaining_essence =
-                                initial_essence.map(|b| b.saturating_add(stats.gained));
-                            single_prog.current_item = Some(label.clone());
-                            single_prog.failure_reasons = stats.failure_reasons.clone();
-                            publish_progress(app, single_prog.clone());
-
-                            match craft_loot_with_retry(
-                                client,
-                                app,
-                                &single_prog,
-                                &recipe_name,
-                                &item.loot_id,
-                                1,
-                                &label,
-                            )
-                            .await
+                            if let Some(Ok(fresh_loot)) = run_cancelable(client.player_loot()).await
                             {
-                                CraftAttemptOutcome::Ok => {
-                                    handled_in_chunk += 1;
-                                    stats.done += 1;
-                                    stats.succeeded += 1;
-                                    stats.gained += item.disenchant_value;
-                                }
-                                CraftAttemptOutcome::Cancelled => {
-                                    stats.cancelled = true;
-                                    break;
-                                }
-                                CraftAttemptOutcome::Err(se, srtt, sattempts) => {
-                                    handled_in_chunk += 1;
-                                    stats.done += 1;
-                                    stats.failed += 1;
-                                    push_failure_reason(
-                                        &mut stats.failure_reasons,
-                                        format!("{label}：{}", se.message),
-                                    );
-                                    crate::log(
-                                        "lol",
-                                        &format!("{fail_prefix}：{label}"),
-                                        &se.log_detail(srtt.as_millis(), sattempts),
-                                        false,
-                                    );
-                                    if se.kind == LcuErrorKind::Disconnected {
-                                        clear_lcu_creds_cache();
-                                        stats.abort_reason = Some(se.message);
+                                let fresh_opt = fresh_loot
+                                    .into_iter()
+                                    .find(|i| i.loot_id.eq_ignore_ascii_case(&active_item.loot_id));
+                                match fresh_opt {
+                                    None => {
+                                        let rest = remaining as usize;
+                                        stats.done += rest;
+                                        stats.skipped += rest;
+                                        crate::log(
+                                            "lol",
+                                            &format!("已同步战利品：{label}"),
+                                            &format!(
+                                                "{} | 强制刷新后该项已不在背包中",
+                                                item_diag_context(&active_item, &current_recipe)
+                                            ),
+                                            true,
+                                        );
                                         break;
                                     }
-                                    if se.kind == LcuErrorKind::Rejected {
-                                        // 确定性业务拒单：立即跳过同 lootId 剩余堆叠，避免无效轰炸
-                                        deterministic_reject = true;
-                                        let rest_unhandled = remaining.saturating_sub(handled_in_chunk);
-                                        if rest_unhandled > 0 {
-                                            stats.done += rest_unhandled as usize;
-                                            stats.failed += rest_unhandled as usize;
+                                    Some(fresh_item) if fresh_item.count == 0 => {
+                                        let rest = remaining as usize;
+                                        stats.done += rest;
+                                        stats.skipped += rest;
+                                        crate::log(
+                                            "lol",
+                                            &format!("已同步战利品：{label}"),
+                                            &format!(
+                                                "{} | 强制刷新后该项数量已为 0",
+                                                item_diag_context(&fresh_item, &current_recipe)
+                                            ),
+                                            true,
+                                        );
+                                        break;
+                                    }
+                                    Some(fresh_item) => {
+                                        active_item = fresh_item;
+                                        let Some(fresh_plan) = resolve_disenchant_plan_live(
+                                            client,
+                                            &active_item,
+                                            target_currency,
+                                            true,
+                                        )
+                                        .await
+                                        else {
+                                            stats.cancelled = true;
+                                            break;
+                                        };
+                                        match fresh_plan {
+                                            DisenchantResolution::NotDisenchantable(reason) => {
+                                                set_cached_disenchant_cap(&active_item, false);
+                                                let rest = remaining as usize;
+                                                stats.done += rest;
+                                                stats.skipped += rest;
+                                                crate::log(
+                                                    "lol",
+                                                    &format!("跳过不可分解战利品：{label}"),
+                                                    &format!(
+                                                        "{} | 刷新后确认不可分解：{reason}",
+                                                        item_diag_context(
+                                                            &active_item,
+                                                            &current_recipe
+                                                        )
+                                                    ),
+                                                    false,
+                                                );
+                                                break;
+                                            }
+                                            DisenchantResolution::Ready { primary, fallbacks } => {
+                                                let mut next_candidates = Vec::new();
+                                                if !tried_recipes
+                                                    .contains(&primary.to_ascii_lowercase())
+                                                {
+                                                    next_candidates.push(primary);
+                                                }
+                                                for fb in fallbacks {
+                                                    if !tried_recipes
+                                                        .contains(&fb.to_ascii_lowercase())
+                                                        && !next_candidates
+                                                            .iter()
+                                                            .any(|x| x.eq_ignore_ascii_case(&fb))
+                                                    {
+                                                        next_candidates.push(fb);
+                                                    }
+                                                }
+                                                if !next_candidates.is_empty() {
+                                                    current_recipe = next_candidates.remove(0);
+                                                    tried_recipes.insert(
+                                                        current_recipe.to_ascii_lowercase(),
+                                                    );
+                                                    fallback_queue = next_candidates;
+                                                    continue;
+                                                }
+                                            }
                                         }
-                                        break;
                                     }
                                 }
                             }
-                            if stats.done < total && sleep_cancelable(DISENCHANT_DELAY).await {
-                                stats.cancelled = true;
-                                break;
-                            }
                         }
-                        if !deterministic_reject {
-                            remaining = remaining.saturating_sub(chunk);
-                        }
-                        if stats.cancelled || stats.abort_reason.is_some() || deterministic_reject {
-                            break;
-                        }
-                    } else {
-                        stats.done += 1;
-                        stats.failed += 1;
-                        remaining -= 1;
+                        // 3. 确定性业务拒单且自愈无效：缓存禁用态并记录完整诊断字段
+                        set_cached_disenchant_cap(&active_item, false);
+                        let rest = remaining as usize;
+                        stats.done += rest;
+                        stats.failed += rest;
                         push_failure_reason(
                             &mut stats.failure_reasons,
                             format!("{label}：{}", err.message),
@@ -3178,18 +3674,33 @@ async fn disenchant_items(
                         crate::log(
                             "lol",
                             &format!("{fail_prefix}：{label}"),
-                            &err.log_detail(rtt.as_millis(), attempts),
+                            &format!(
+                                "{} | {}",
+                                item_diag_context(&active_item, &current_recipe),
+                                err.log_detail(rtt.as_millis(), attempts)
+                            ),
                             false,
                         );
-                        if err.kind == LcuErrorKind::Rejected && remaining > 0 {
-                            stats.done += remaining as usize;
-                            stats.failed += remaining as usize;
-                            break;
-                        }
+                        break;
                     }
-                    if skip_outer_sleep {
-                        continue;
-                    }
+                    // 非 Rejected 瞬时错误（重试耗尽）
+                    stats.done += 1;
+                    stats.failed += 1;
+                    remaining -= 1;
+                    push_failure_reason(
+                        &mut stats.failure_reasons,
+                        format!("{label}：{}", err.message),
+                    );
+                    crate::log(
+                        "lol",
+                        &format!("{fail_prefix}：{label}"),
+                        &format!(
+                            "{} | {}",
+                            item_diag_context(&active_item, &current_recipe),
+                            err.log_detail(rtt.as_millis(), attempts)
+                        ),
+                        false,
+                    );
                 }
             }
 
@@ -3466,6 +3977,7 @@ pub async fn lol_tools_disenchant_be(app: AppHandle) -> Result<LolToolProgress, 
             done: 0,
             total: targets.iter().map(|i| i.count as usize).sum(),
             succeeded: 0,
+            skipped: 0,
             failed: 0,
             gained: 0,
             cancelled,
@@ -3521,24 +4033,19 @@ pub async fn lol_tools_disenchant_be(app: AppHandle) -> Result<LolToolProgress, 
     let bal_suffix = after_be
         .map(|v| format!("，当前蓝精萃 {v}"))
         .unwrap_or_default();
-    let summary = if final_cancelled {
-        format!(
-            "已手动停止：开启胶囊 {opened_capsules} 个，分解 {} 件，{delta_label} 蓝精萃，失败 {total_failed}{bal_suffix}",
-            stats.succeeded
-        )
-    } else if let Some(ref reason) = final_abort {
-        format!(
-            "连接异常中止（{reason}）：开启胶囊 {opened_capsules} 个，分解 {} 件，{delta_label} 蓝精萃，失败 {total_failed}{bal_suffix}",
-            stats.succeeded
-        )
-    } else if opened_capsules == 0 && stats.succeeded == 0 && total_failed == 0 {
-        "没有可开启的英雄胶囊或可分解为蓝色精萃的战利品".to_string()
-    } else {
-        format!(
-            "完成：开启胶囊 {opened_capsules} 个，分解 {} 件，{delta_label} 蓝精萃，失败 {total_failed}{bal_suffix}",
-            stats.succeeded
-        )
-    };
+    let summary = build_disenchant_summary(
+        "蓝精萃",
+        "没有可开启的英雄胶囊或可分解为蓝色精萃的战利品",
+        opened_capsules,
+        stats.succeeded,
+        stats.skipped,
+        0,
+        total_failed,
+        &delta_label,
+        &bal_suffix,
+        final_cancelled,
+        final_abort.as_deref(),
+    );
     crate::log(
         "lol",
         "一键转蓝色精萃",
@@ -3563,6 +4070,7 @@ pub async fn lol_tools_disenchant_be(app: AppHandle) -> Result<LolToolProgress, 
     result.done = final_done;
     result.total = final_total;
     result.succeeded = final_succeeded;
+    result.skipped = stats.skipped;
     result.failed = total_failed;
     result.essence_delta = essence_delta;
     result.finished = true;
@@ -3667,34 +4175,20 @@ pub async fn lol_tools_disenchant_oe(
     let bal_suffix = after_oe
         .map(|v| format!("，当前橙精萃 {v}"))
         .unwrap_or_default();
-    let skip_suffix = if skipped_statstones > 0 {
-        format!("，已跳过 {skipped_statstones} 件永恒星碑碎片")
-    } else {
-        String::new()
-    };
-
-    let summary = if stats.cancelled {
-        format!(
-            "已手动停止：分解 {} 件，{delta_label} 橙精萃，失败 {}{skip_suffix}{bal_suffix}",
-            stats.succeeded, stats.failed
-        )
-    } else if let Some(ref reason) = stats.abort_reason {
-        format!(
-            "连接异常中止（{reason}）：分解 {} 件，{delta_label} 橙精萃，失败 {}{skip_suffix}{bal_suffix}",
-            stats.succeeded, stats.failed
-        )
-    } else if stats.succeeded == 0 && stats.failed == 0 {
-        if skipped_statstones > 0 {
-            format!("没有其他可分解为橙色精萃的战利品（已跳过 {skipped_statstones} 件永恒星碑碎片）")
-        } else {
-            "没有可分解为橙色精萃的战利品".to_string()
-        }
-    } else {
-        format!(
-            "完成：分解 {} 件，{delta_label} 橙精萃，失败 {}{skip_suffix}{bal_suffix}",
-            stats.succeeded, stats.failed
-        )
-    };
+    let total_skipped = skipped_statstones + stats.skipped;
+    let summary = build_disenchant_summary(
+        "橙精萃",
+        "没有可分解为橙色精萃的战利品",
+        0,
+        stats.succeeded,
+        total_skipped,
+        skipped_statstones,
+        stats.failed,
+        &delta_label,
+        &bal_suffix,
+        stats.cancelled,
+        stats.abort_reason.as_deref(),
+    );
     crate::log(
         "lol",
         "一键转橙色精萃",
@@ -3708,7 +4202,7 @@ pub async fn lol_tools_disenchant_oe(
     result.total = stats.total;
     result.succeeded = stats.succeeded;
     result.failed = stats.failed;
-    result.skipped = skipped_statstones;
+    result.skipped = total_skipped;
     result.essence_delta = essence_delta;
     result.finished = true;
     result.cancelled = stats.cancelled;
@@ -4204,8 +4698,12 @@ mod tests {
         );
         statstone.disenchant_recipe_name.clear();
         assert_eq!(
-            select_disenchant_recipe(&[], "CURRENCY_cosmetic", &statstone.loot_type),
+            select_disenchant_recipe(&[], "CURRENCY_cosmetic", &statstone.loot_id, &statstone.loot_type, true),
             Some("STATSTONE_SHARD_DISENCHANT".into())
+        );
+        assert_eq!(
+            select_disenchant_recipe(&[], "CURRENCY_cosmetic", &statstone.loot_id, &statstone.loot_type, false),
+            None
         );
 
         // 资产分类明细汇总核验
@@ -4364,7 +4862,13 @@ mod tests {
             },
         ];
         assert_eq!(
-            select_disenchant_recipe(&skin_recipes, "CURRENCY_cosmetic", "SKIN_RENTAL"),
+            select_disenchant_recipe(
+                &skin_recipes,
+                "CURRENCY_cosmetic",
+                "SKIN_RENTAL_1001",
+                "SKIN_RENTAL",
+                false
+            ),
             Some("SKIN_RENTAL_disenchant".into())
         );
     }
@@ -4647,5 +5151,132 @@ mod tests {
         assert!(is_lcu_offline_cached());
         clear_lcu_creds_cache();
         assert!(!is_lcu_offline_cached());
+    }
+
+    #[test]
+    fn client_error_disenchant_status_context_menu_and_summary_work() {
+        // 1. HTTP 500 [RPC_ERROR]: ... CLIENT_ERROR 必须判为 Rejected（不退避重试）且文案可读，同时保留原始明细
+        let body = r#"{"errorCode":"RPC_ERROR","message":"Unexpected status in ProcessPlayerLootUpdateResponse: CLIENT_ERROR (RPC_ERROR)"}"#;
+        let err = evaluate_craft_http_response(500, body).unwrap_err();
+        assert_eq!(err.kind, LcuErrorKind::Rejected);
+        assert_eq!(err.status, Some(500));
+        assert_eq!(err.error_code.as_deref(), Some("RPC_ERROR"));
+        assert!(err.message.contains("客户端拒绝"));
+        let log_txt = err.log_detail(31, 1);
+        assert!(log_txt.contains("CLIENT_ERROR"));
+
+        // 2. CANNOT_DISENCHANT 等状态字段必须在过滤层拦截
+        let mut cannot = sample_loot("CHAMPION_RENTAL_777", "CHAMPION_RENTAL", 1);
+        cannot.disenchant_loot_name = "CURRENCY_champion".into();
+        cannot.disenchant_value = 630;
+        cannot.disenchant_status = "CANNOT_DISENCHANT".into();
+        assert!(!is_be_disenchantable(&cannot));
+
+        let mut ok_item = sample_loot("CHAMPION_RENTAL_777", "CHAMPION_RENTAL", 1);
+        ok_item.disenchant_loot_name = "CURRENCY_champion".into();
+        ok_item.disenchant_value = 630;
+        ok_item.disenchant_recipe_name = "CHAMPION_RENTAL_disenchant".into();
+        ok_item.disenchant_status = "CAN_DISENCHANT".into();
+        assert!(is_be_disenchantable(&ok_item));
+
+        // 3. context-menu 启用项优先，同时保留不同备用配方
+        let enabled_menu = vec![LootContextMenuItem {
+            action_type: "DISENCHANT".into(),
+            recipe_name: "CHAMPION_RENTAL_disenchant_v2".into(),
+            enabled: true,
+            essence_type: "CURRENCY_champion".into(),
+            ..Default::default()
+        }];
+        let plan = resolve_disenchant_plan(&ok_item, "CURRENCY_champion", Some(&enabled_menu), None);
+        assert_eq!(
+            plan,
+            DisenchantResolution::Ready {
+                primary: "CHAMPION_RENTAL_disenchant_v2".into(),
+                fallbacks: vec!["CHAMPION_RENTAL_disenchant".into()],
+            }
+        );
+
+        // 4. context-menu 存在 DISENCHANT 但 disabled -> NotDisenchantable
+        let disabled_menu = vec![LootContextMenuItem {
+            action_type: "DISENCHANT".into(),
+            recipe_name: "CHAMPION_RENTAL_disenchant".into(),
+            enabled: false,
+            ..Default::default()
+        }];
+        assert!(matches!(
+            resolve_disenchant_plan(&ok_item, "CURRENCY_champion", Some(&disabled_menu), None),
+            DisenchantResolution::NotDisenchantable(_)
+        ));
+
+        // 5. context-menu 非空但不含 DISENCHANT -> NotDisenchantable
+        let no_disenchant_menu = vec![LootContextMenuItem {
+            action_type: "UPGRADE".into(),
+            recipe_name: "CHAMPION_upgrade".into(),
+            enabled: true,
+            ..Default::default()
+        }];
+        assert!(matches!(
+            resolve_disenchant_plan(&ok_item, "CURRENCY_champion", Some(&no_disenchant_menu), None),
+            DisenchantResolution::NotDisenchantable(_)
+        ));
+
+        // 6. recipes 返回 200 空列表时不得凭空拼接 {type}_disenchant
+        assert!(matches!(
+            resolve_disenchant_plan(&ok_item, "CURRENCY_champion", None, Some(&[])),
+            DisenchantResolution::NotDisenchantable(_)
+        ));
+
+        // 7. 拦截多槽 DISENCHANT 配方
+        let multi_slot = vec![LootRecipe {
+            recipe_name: "CHAMPION_RENTAL_multi_disenchant".into(),
+            recipe_type: "DISENCHANT".into(),
+            outputs: vec![LootRecipeOutput {
+                loot_name: "CURRENCY_champion".into(),
+            }],
+            slots: vec![
+                LootRecipeSlot {
+                    loot_ids: vec!["CHAMPION_RENTAL_777".into()],
+                    quantity: 1,
+                },
+                LootRecipeSlot {
+                    loot_ids: vec!["MATERIAL_key".into()],
+                    quantity: 1,
+                },
+            ],
+        }];
+        assert_eq!(
+            select_disenchant_recipe(
+                &multi_slot,
+                "CURRENCY_champion",
+                "CHAMPION_RENTAL_777",
+                "CHAMPION_RENTAL",
+                false
+            ),
+            None
+        );
+
+        // 8. 双接口均不可用时才退回 disenchantRecipeName / 类型兜底
+        assert!(matches!(
+            resolve_disenchant_plan(&ok_item, "CURRENCY_champion", None, None),
+            DisenchantResolution::Ready { .. }
+        ));
+
+        // 9. 精简汇总文案不再输出“开启胶囊 0 个，分解 0 件，实际 +0 蓝精萃”
+        let all_fail = build_disenchant_summary(
+            "蓝精萃",
+            "空",
+            0,
+            0,
+            0,
+            0,
+            1,
+            "实际 +0",
+            "，当前蓝精萃 6080",
+            false,
+            None,
+        );
+        assert_eq!(all_fail, "分解失败：共 1 件未能分解，当前蓝精萃 6080");
+        assert!(!all_fail.contains("开启胶囊 0"));
+        assert!(!all_fail.contains("+0"));
     }
 }
