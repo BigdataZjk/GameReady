@@ -10,21 +10,24 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
 use tauri::{AppHandle, Emitter};
 
-const BUY_BASE_DELAY: Duration = Duration::from_millis(1100);
-const BUY_MAX_DELAY: Duration = Duration::from_millis(3000);
-const BUY_SETTLE_EVERY: usize = 5;
-const BUY_SETTLE_DELAY: Duration = Duration::from_millis(1500);
+const BUY_MIN_DELAY: Duration = Duration::from_millis(220);
+const BUY_RMS_MIN_DELAY: Duration = Duration::from_millis(380);
+const BUY_MAX_DELAY: Duration = Duration::from_millis(2400);
+const BUY_SETTLE_EVERY: usize = 8;
+const BUY_SETTLE_DELAY: Duration = Duration::from_millis(550);
 const BUY_MAX_CONSECUTIVE_FAILURES: usize = 3;
 
-const DISENCHANT_DELAY: Duration = Duration::from_millis(550);
+const DISENCHANT_DELAY: Duration = Duration::from_millis(260);
 const DISENCHANT_CHUNK: u32 = 5;
 
-const CAPSULE_OPEN_DELAY: Duration = Duration::from_millis(450);
-const CAPSULE_SETTLE_DELAY: Duration = Duration::from_millis(450);
+const CAPSULE_OPEN_DELAY: Duration = Duration::from_millis(260);
+const CAPSULE_SETTLE_DELAY: Duration = Duration::from_millis(320);
 const CAPSULE_SETTLE_POLLS: usize = 3;
 
-const RETRY_BACKOFF_SECS: &[u64] = &[2, 4];
+const RETRY_BACKOFF_SECS: &[u64] = &[1, 2];
 const FINAL_WALLET_TIMEOUT: Duration = Duration::from_secs(2);
+const WALLET_SETTLE_RETRY_DELAY: Duration = Duration::from_millis(250);
+const WALLET_SETTLE_MAX_RETRIES: usize = 2;
 const MAX_FAILURE_REASONS: usize = 5;
 
 static TASK_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -53,8 +56,8 @@ static LCU_WRITE_HTTP: LazyLock<Result<reqwest::Client, String>> = LazyLock::new
     reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
         .no_proxy()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(0)
         .build()
         .map_err(|e| format!("创建本地客户端写入连接失败：{e}"))
@@ -1114,12 +1117,100 @@ fn evaluate_craft_http_response(status: u16, body: &str) -> Result<(), LcuWriteE
     ))
 }
 
-/// 自适应购买节奏：`max(1100ms, last_rtt * 1.5).min(3000ms)`
-fn adaptive_buy_delay(last_rtt: Duration) -> Duration {
-    let scaled_ms = ((last_rtt.as_millis() as f64) * 1.5).round() as u64;
-    Duration::from_millis(scaled_ms)
-        .max(BUY_BASE_DELAY)
-        .min(BUY_MAX_DELAY)
+/// AIMD 自适应购买节流器：顺畅时贴近高速节奏（220ms 起步），遇限流/慢响应秒级降速稳住后再平滑回升。
+struct BuyPacer {
+    floor: Duration,
+    clean_streak: usize,
+}
+
+impl BuyPacer {
+    fn new() -> Self {
+        Self {
+            floor: BUY_MIN_DELAY,
+            clean_streak: 0,
+        }
+    }
+
+    fn next_delay(&mut self, last_rtt: Duration, had_retry: bool, use_rms: bool) -> Duration {
+        if had_retry {
+            self.clean_streak = 0;
+            self.floor = self
+                .floor
+                .saturating_mul(2)
+                .max(Duration::from_millis(700))
+                .min(BUY_MAX_DELAY);
+        } else if last_rtt >= Duration::from_millis(1200) {
+            self.clean_streak = 0;
+            self.floor = self
+                .floor
+                .saturating_add(Duration::from_millis(250))
+                .min(BUY_MAX_DELAY);
+        } else {
+            self.clean_streak += 1;
+            if self.clean_streak >= 3 {
+                self.clean_streak = 0;
+                self.floor = self
+                    .floor
+                    .saturating_sub(Duration::from_millis(150))
+                    .max(BUY_MIN_DELAY);
+            }
+        }
+        let scaled_ms = ((last_rtt.as_millis() as f64) * 0.45).round() as u64;
+        let mut delay = Duration::from_millis(scaled_ms).max(self.floor);
+        if use_rms {
+            delay = delay.max(BUY_RMS_MIN_DELAY);
+        }
+        delay.min(BUY_MAX_DELAY)
+    }
+
+    fn on_failure(&mut self) -> Duration {
+        self.clean_streak = 0;
+        self.floor = self
+            .floor
+            .saturating_add(Duration::from_millis(450))
+            .max(Duration::from_millis(700))
+            .min(BUY_MAX_DELAY);
+        self.floor
+    }
+}
+
+/// 写操作结束后回查真实钱包，若 LCU 异步延迟导致数值尚未变化则短间隔复查（最多 2 次）。
+async fn settle_wallet_after_write(
+    client: &LcuClient,
+    is_be: bool,
+    prev_value: Option<u64>,
+    expect_change: bool,
+) -> Option<u64> {
+    let mut latest = if is_be {
+        client.wallet_be_quick().await
+    } else {
+        client.wallet_oe_quick().await
+    };
+    if !expect_change {
+        return latest;
+    }
+    let Some(prev) = prev_value else {
+        return latest;
+    };
+    for _ in 0..WALLET_SETTLE_MAX_RETRIES {
+        if let Some(val) = latest {
+            if val != prev {
+                break;
+            }
+        }
+        if sleep_cancelable(WALLET_SETTLE_RETRY_DELAY).await {
+            break;
+        }
+        let next = if is_be {
+            client.wallet_be_quick().await
+        } else {
+            client.wallet_oe_quick().await
+        };
+        if next.is_some() {
+            latest = next;
+        }
+    }
+    latest
 }
 
 fn truncate_reason(s: &str, max_chars: usize) -> String {
@@ -2007,7 +2098,7 @@ pub async fn lol_tools_snapshot() -> Result<LolToolsSnapshot, String> {
         .await
         .unwrap_or_else(|_| load_config());
     let running_task = lock_mutex(&TASK_STATE).clone();
-    let Ok(client) = LcuClient::connect_async().await else {
+    let offline_snapshot = |cfg: LolToolsConfig, running_task: Option<LolToolProgress>| {
         let champions = cfg
             .champions_cache
             .iter()
@@ -2020,7 +2111,7 @@ pub async fn lol_tools_snapshot() -> Result<LolToolsSnapshot, String> {
                 owned: false,
             })
             .collect();
-        return Ok(LolToolsSnapshot {
+        LolToolsSnapshot {
             client_connected: false,
             client_state: "disconnected".to_string(),
             client_error: Some("未检测到运行中的 LOL 客户端".to_string()),
@@ -2042,15 +2133,42 @@ pub async fn lol_tools_snapshot() -> Result<LolToolsSnapshot, String> {
             oe_expected_essence: 0,
             oe_expected_essence_no_statstones: 0,
             running_task,
-        });
+        }
     };
 
-    let (be_res, oe_res, catalog_res, loot_res) = tokio::join!(
+    let Ok(mut client) = LcuClient::connect_cached_async().await else {
+        return Ok(offline_snapshot(cfg, running_task));
+    };
+
+    let (mut be_res, mut oe_res, mut catalog_res, mut loot_res) = tokio::join!(
         client.wallet_be(),
         client.wallet_oe(),
         client.catalog_champions(),
         client.player_loot(),
     );
+
+    // 缓存凭据可能因客户端重启/退出失效，回退一次完整重新发现重试
+    if be_res.is_err() && oe_res.is_err() && catalog_res.is_err() && loot_res.is_err() {
+        clear_lcu_creds_cache();
+        match LcuClient::connect_async().await {
+            Ok(fresh_client) => {
+                client = fresh_client;
+                let pair = tokio::join!(
+                    client.wallet_be(),
+                    client.wallet_oe(),
+                    client.catalog_champions(),
+                    client.player_loot(),
+                );
+                be_res = pair.0;
+                oe_res = pair.1;
+                catalog_res = pair.2;
+                loot_res = pair.3;
+            }
+            Err(_) => {
+                return Ok(offline_snapshot(cfg, running_task));
+            }
+        }
+    }
 
     let blue_essence = be_res.ok();
     let orange_essence = oe_res.ok();
@@ -2066,11 +2184,16 @@ pub async fn lol_tools_snapshot() -> Result<LolToolsSnapshot, String> {
                     be_price: c.be_price,
                 })
                 .collect();
-            let updated_cfg = tokio::task::spawn_blocking(move || {
-                update_champions_cache_at(&config_path(), new_cache).unwrap_or_else(|_| load_config())
-            })
-            .await
-            .unwrap_or_else(|_| load_config());
+            let updated_cfg = if new_cache != cfg.champions_cache {
+                tokio::task::spawn_blocking(move || {
+                    update_champions_cache_at(&config_path(), new_cache)
+                        .unwrap_or_else(|_| load_config())
+                })
+                .await
+                .unwrap_or_else(|_| load_config())
+            } else {
+                cfg
+            };
             (list, None, updated_cfg)
         }
         Err(e) => {
@@ -2227,6 +2350,7 @@ pub async fn lol_tools_buy_champions(app: AppHandle) -> Result<LolToolProgress, 
             return Err(e);
         }
     };
+    let initial_be = current_be;
     let champions = match champ_res {
         Ok(list) => list,
         Err(e) => {
@@ -2254,6 +2378,7 @@ pub async fn lol_tools_buy_champions(app: AppHandle) -> Result<LolToolProgress, 
     let mut failure_reasons: Vec<String> = Vec::new();
     let mut consecutive_bought = 0usize;
     let mut consecutive_failures = 0usize;
+    let mut pacer = BuyPacer::new();
     let mut cancelled = false;
     let mut abort_reason: Option<String> = None;
     let mut circuit_broken_reason: Option<String> = None;
@@ -2453,12 +2578,7 @@ pub async fn lol_tools_buy_champions(app: AppHandle) -> Result<LolToolProgress, 
                 );
                 publish_progress(&app, done_prog);
 
-                let mut delay = adaptive_buy_delay(last_rtt);
-                if use_rms_hint {
-                    delay = delay
-                        .max(Duration::from_millis(1300))
-                        .min(BUY_MAX_DELAY);
-                }
+                let delay = pacer.next_delay(last_rtt, attempts_used > 1, use_rms_hint);
                 if sleep_cancelable(delay).await {
                     cancelled = true;
                     break;
@@ -2518,11 +2638,12 @@ pub async fn lol_tools_buy_champions(app: AppHandle) -> Result<LolToolProgress, 
                 cancelled = true;
                 break;
             }
-            if idx + 1 < total && sleep_cancelable(BUY_BASE_DELAY).await {
+            let fail_delay = pacer.on_failure();
+            if idx + 1 < total && sleep_cancelable(fail_delay).await {
                 cancelled = true;
                 break;
             }
-        } else if idx + 1 < total && sleep_cancelable(Duration::from_millis(300)).await {
+        } else if idx + 1 < total && sleep_cancelable(Duration::from_millis(200)).await {
             cancelled = true;
             break;
         }
@@ -2531,7 +2652,9 @@ pub async fn lol_tools_buy_champions(app: AppHandle) -> Result<LolToolProgress, 
     let final_be = if cancelled || abort_reason.is_some() {
         current_be
     } else {
-        client.wallet_be_quick().await.unwrap_or(current_be)
+        settle_wallet_after_write(&client, true, Some(initial_be), succeeded > 0)
+            .await
+            .unwrap_or(current_be)
     };
 
     let skip_part = if skipped > 0 {
@@ -3187,7 +3310,13 @@ pub async fn lol_tools_disenchant_be(app: AppHandle) -> Result<LolToolProgress, 
     } else if opened_capsules == 0 && stats.succeeded == 0 && total_failed == 0 {
         before_be
     } else {
-        client.wallet_be_quick().await
+        settle_wallet_after_write(
+            &client,
+            true,
+            before_be,
+            opened_capsules > 0 || stats.succeeded > 0,
+        )
+        .await
     };
 
     // 优先使用真实钱包差值作为 essence_delta，准确计入胶囊直接产出的蓝精萃
@@ -3328,7 +3457,7 @@ pub async fn lol_tools_disenchant_oe(
     } else if stats.succeeded == 0 && stats.failed == 0 {
         before_oe
     } else {
-        client.wallet_oe_quick().await
+        settle_wallet_after_write(&client, false, before_oe, stats.succeeded > 0).await
     };
 
     let (essence_delta, delta_label) = match (before_oe, after_oe) {
@@ -3642,19 +3771,45 @@ mod tests {
             LcuErrorKind::Disconnected
         );
 
-        // 自适应购买节奏：max(1100ms, rtt * 1.5).min(3000ms)
+        // AIMD 自适应购买节流器：高速起跑 -> RTT 缩放 -> RMS 下限 -> 重试/慢响应降速 -> 连续 3 笔干净平滑回落 -> 失败降速与上限截断
+        let mut pacer = BuyPacer::new();
         assert_eq!(
-            adaptive_buy_delay(Duration::from_millis(200)),
-            Duration::from_millis(1100)
+            pacer.next_delay(Duration::from_millis(120), false, false),
+            BUY_MIN_DELAY
         );
         assert_eq!(
-            adaptive_buy_delay(Duration::from_millis(1000)),
-            Duration::from_millis(1500)
+            pacer.next_delay(Duration::from_millis(800), false, false),
+            Duration::from_millis(360)
         );
         assert_eq!(
-            adaptive_buy_delay(Duration::from_millis(2600)),
-            Duration::from_millis(3000)
+            pacer.next_delay(Duration::from_millis(120), false, true),
+            BUY_RMS_MIN_DELAY
         );
+        // 触发重试 -> 立即升压到 >= 700ms
+        let retry_delay = pacer.next_delay(Duration::from_millis(150), true, false);
+        assert!(retry_delay >= Duration::from_millis(700));
+        // 连续 3 笔干净快速响应 -> 平滑下降 150ms
+        assert_eq!(
+            pacer.next_delay(Duration::from_millis(100), false, false),
+            retry_delay
+        );
+        assert_eq!(
+            pacer.next_delay(Duration::from_millis(100), false, false),
+            retry_delay
+        );
+        assert_eq!(
+            pacer.next_delay(Duration::from_millis(100), false, false),
+            retry_delay - Duration::from_millis(150)
+        );
+        // 慢响应（>= 1200ms）温和升压
+        let slow_delay = pacer.next_delay(Duration::from_millis(1200), false, false);
+        assert!(slow_delay >= Duration::from_millis(800));
+        // 连续失败升压且绝不超过 BUY_MAX_DELAY
+        let mut capped = Duration::ZERO;
+        for _ in 0..8 {
+            capped = pacer.on_failure();
+        }
+        assert_eq!(capped, BUY_MAX_DELAY);
     }
 
     #[test]

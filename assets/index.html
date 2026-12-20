@@ -525,13 +525,6 @@ body.rail-dragging{ cursor:grabbing; }
   cursor:pointer; font-family:inherit; transition:color .14s, border-color .14s, background .14s; flex:none;
 }
 .lt-back-btn:hover{ color:var(--txt); border-color:var(--border-strong); background:var(--surface-3); }
-.lt-refresh{
-  margin-left:auto; border:1px solid var(--border-default); background:var(--surface-2); color:var(--txt2);
-  border-radius:6px; padding:4px 9px; font-size:11px; cursor:pointer; font-family:inherit;
-  transition:color .14s, border-color .14s, background .14s; flex:none;
-}
-.lt-refresh:hover:not(:disabled){ color:var(--txt); border-color:var(--border-strong); background:var(--surface-3); }
-.lt-refresh:disabled{ opacity:.45; cursor:default; }
 
 /* 双层控制头（彻底消除 480/540 重叠） */
 .lt-topbar{
@@ -603,27 +596,6 @@ body.rail-dragging{ cursor:grabbing; }
 .lt-conn-warn[data-state="disconnected"]{ color:var(--err); background:var(--err-soft); border-color:var(--err-bd); }
 .lt-conn-warn[hidden]{ display:none; }
 
-/* 执行前轻量内联确认卡 */
-.lt-confirm-card{
-  flex:none; background:var(--surface-2); border:1px solid var(--border-strong); border-radius:8px;
-  padding:9px 11px; display:flex; flex-direction:column; gap:7px;
-}
-.lt-confirm-card[hidden]{ display:none; }
-.lt-confirm-card[data-kind="buy"]{ border-color:var(--lol-bd); }
-.lt-confirm-card[data-kind="be"]{ border-color:var(--be-bd); }
-.lt-confirm-card[data-kind="oe"]{ border-color:var(--oe-bd); }
-.lt-confirm-title{ font-size:12px; font-weight:600; color:var(--txt); display:flex; align-items:center; justify-content:space-between; gap:8px; }
-.lt-confirm-body{ font-size:11px; color:var(--txt2); line-height:1.55; font-variant-numeric:tabular-nums; }
-.lt-confirm-warn{ font-size:10.5px; color:var(--warn); line-height:1.45; }
-.lt-confirm-check{
-  display:inline-flex; align-items:center; gap:6px; font-size:11px; color:var(--txt);
-  cursor:pointer; user-select:none;
-}
-.lt-confirm-check input{ accent-color:var(--oe); cursor:pointer; }
-.lt-confirm-actions{ display:flex; align-items:center; justify-content:flex-end; gap:6px; }
-.lt-confirm-actions .btn{ height:27px; padding:0 11px; font-size:11px; border-radius:6px; }
-.lt-confirm-actions .lt-exec-btn{ height:27px; padding:0 12px; font-size:11px; border-radius:6px; }
-
 /* 优先队列卡片（去四层套娃：内部底线分隔） */
 .lt-queue-card{
   flex:1; min-height:0; background:var(--surface-2); border:1px solid var(--border-default); border-radius:10px;
@@ -648,15 +620,13 @@ body.rail-dragging{ cursor:grabbing; }
 .lt-text-btn:hover:not(:disabled){ color:var(--txt); background:var(--surface-3); }
 .lt-text-btn.danger:hover:not(:disabled),
 .lt-text-btn.confirming{ color:var(--err); background:var(--err-soft); border-color:var(--err-bd); font-weight:600; }
-.lt-text-btn.clean{ color:var(--ok); }
-.lt-text-btn.clean:hover:not(:disabled){ background:var(--ok-soft); color:var(--ok); }
 .lt-text-btn[hidden]{ display:none; }
 .lt-text-btn:disabled{ opacity:.38; cursor:default; }
 
 /* 策略与预算沙盘区（与队列卡一体通栏浅色带） */
 .lt-strategy-bar{
-  flex:none; display:flex; flex-direction:column; gap:6px;
-  padding:7px 11px; background:rgba(0,0,0,0.16);
+  flex:none; display:flex; flex-direction:column; gap:4px;
+  padding:6px 10px; background:rgba(0,0,0,0.16);
   border-top:1px solid var(--border-subtle); border-bottom:1px solid var(--border-subtle);
 }
 .lt-strategy-row{ display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
@@ -665,7 +635,7 @@ body.rail-dragging{ cursor:grabbing; }
 .lt-fill-inline .toggle{ transform:scale(.82); transform-origin:center; }
 .lt-budget-summary{
   font-size:11px; color:var(--txt2); font-variant-numeric:tabular-nums;
-  display:flex; align-items:center; gap:6px; line-height:1.4;
+  display:flex; align-items:center; gap:6px; line-height:1.35;
 }
 .lt-budget-summary strong{ color:var(--lol-txt); font-weight:600; }
 .lt-budget-summary .dim{ color:var(--txt3); }
@@ -673,7 +643,7 @@ body.rail-dragging{ cursor:grabbing; }
 /* 优先队列列表（无封闭外框，改底线分隔） */
 .lt-prio-list{ flex:1; min-height:0; display:flex; flex-direction:column; overflow-y:auto; position:relative; }
 .lt-prio-item{
-  flex:none; display:flex; align-items:center; gap:7px; padding:0 10px; height:36px;
+  flex:none; display:flex; align-items:center; gap:7px; padding:0 8px; height:34px;
   background:transparent; border-bottom:1px solid var(--border-subtle);
   font-size:11.5px; cursor:grab;
   user-select:none; -webkit-user-select:none; touch-action:none;
@@ -681,7 +651,6 @@ body.rail-dragging{ cursor:grabbing; }
 }
 .lt-prio-item:last-child{ border-bottom:none; }
 .lt-prio-item:hover{ background:var(--surface-3); }
-.lt-prio-item.is-owned{ opacity:.68; }
 .lt-prio-list.single .lt-prio-item,
 .lt-prio-list.locked .lt-prio-item{ cursor:default; }
 .lt-prio-list.single .lt-drag-grip,
@@ -705,49 +674,51 @@ body.rail-dragging{ cursor:grabbing; }
 .lt-drag-pill i{ font-style:normal; color:var(--lol); font-family:var(--font-mono); font-variant-numeric:tabular-nums; }
 body.lt-prio-dragging{ cursor:grabbing !important; }
 body.lt-prio-dragging *{ cursor:grabbing !important; }
-.lt-drag-grip{ color:var(--txt3); font-size:11px; letter-spacing:-1px; flex:none; opacity:.55; }
+.lt-drag-grip{ color:var(--txt3); font-size:11px; letter-spacing:-1px; flex:none; opacity:.35; transition:opacity .12s; }
+.lt-prio-item:hover .lt-drag-grip{ opacity:.75; }
 .lt-prio-idx{
-  width:20px; text-align:right; font-family:var(--font-mono); font-variant-numeric:tabular-nums;
+  width:18px; text-align:right; font-family:var(--font-mono); font-variant-numeric:tabular-nums;
   font-size:10.5px; font-weight:600; color:var(--txt3); flex:none;
 }
+.lt-prio-idx.top3{ color:var(--lol-txt); }
 .lt-prio-ava{
-  position:relative; width:24px; height:24px; flex:none; border-radius:5px; overflow:hidden;
+  position:relative; width:26px; height:26px; flex:none; border-radius:5px; overflow:hidden;
   background:var(--surface-3); border:1px solid var(--border-default);
   display:grid; place-items:center;
 }
-.lt-prio-ava-fb{ font-size:10px; font-weight:600; color:var(--txt2); line-height:1; }
+.lt-prio-ava-fb{ font-size:10.5px; font-weight:600; color:var(--txt2); line-height:1; }
 .lt-prio-ava img{
   position:absolute; inset:0; width:100%; height:100%; object-fit:cover;
   transform:scale(1.09); opacity:0; transition:opacity .14s ease;
 }
 .lt-prio-ava img.loaded{ opacity:1; }
-.lt-prio-name{ flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--txt); }
+.lt-prio-name{ flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--txt); font-weight:500; }
 .lt-prio-price{
   font-family:var(--font-mono); font-variant-numeric:tabular-nums;
-  font-size:10.5px; color:var(--be-txt); flex:none;
+  font-size:10.5px; color:var(--be-txt); flex:none; white-space:nowrap;
 }
-.lt-owned-tag, .lt-plan-tag{
+.lt-prio-price.dim{ color:var(--txt3); }
+.lt-plan-tag{
   font-size:10px; padding:1px 5px; border-radius:4px; flex:none; line-height:1.35;
   font-variant-numeric:tabular-nums; white-space:nowrap;
 }
-.lt-owned-tag{ background:var(--ok-soft); color:var(--ok); }
 .lt-plan-tag.buyable{ background:var(--lol-soft); color:var(--lol-txt); }
 .lt-plan-tag.short{ background:var(--surface-3); color:var(--txt2); }
-.lt-mini-btns{ display:flex; gap:2px; flex:none; opacity:.82; transition:opacity .12s; }
+.lt-mini-btns{ display:flex; gap:1px; flex:none; opacity:.42; transition:opacity .12s; }
 .lt-prio-item:hover .lt-mini-btns,
 .lt-prio-item:focus-within .lt-mini-btns{ opacity:1; }
 .lt-mini-btns button{
-  width:20px; height:20px; border-radius:4px; border:1px solid transparent;
+  width:22px; height:22px; border-radius:4px; border:1px solid transparent;
   background:transparent; color:var(--txt2); cursor:pointer;
   display:inline-flex; align-items:center; justify-content:center; padding:0;
 }
 .lt-mini-btns button svg{ width:12px; height:12px; display:block; flex:none; }
 .lt-mini-btns button:hover:not(:disabled){ color:var(--txt); background:var(--surface-4); }
 .lt-mini-btns button[data-act="del"]:hover:not(:disabled){ color:var(--err); background:var(--err-soft); }
-.lt-mini-btns button:disabled{ opacity:.24; cursor:default; }
+.lt-mini-btns button:disabled{ opacity:.22; cursor:default; }
 .lt-mini-btns button:focus-visible{ outline:1.5px solid var(--lol); outline-offset:-1px; opacity:1; }
 
-/* 全高选人抽屉（2 列舒展网格 + 仅未拥有 + 动态价格 + 角色定位） */
+/* 全高选人抽屉（紧凑正方形头像网格 + 下方小字中文名 + 横向已选小头像条） */
 .lt-drawer{
   position:absolute; inset:0; z-index:25; background:var(--surface-1);
   padding:12px 16px 10px; display:flex; flex-direction:column; gap:8px;
@@ -778,7 +749,7 @@ body.lt-prio-dragging *{ cursor:grabbing !important; }
 }
 .lt-sort-btn:hover{ color:var(--txt); border-color:var(--border-strong); background:var(--surface-3); }
 
-/* 筛选条（仅未拥有 + 动态价格档位 + 角色定位；多档位锁定单行优雅横滑，绝不挤压英雄网格） */
+/* 筛选条（动态价格档位 + 角色定位；多档位锁定单行优雅横滑，绝不挤压英雄网格） */
 .lt-filter-rows{ flex:none; display:flex; flex-direction:column; gap:5px; min-width:0; }
 .lt-filter-row{
   display:flex; flex-wrap:nowrap; align-items:center; gap:5px;
@@ -795,64 +766,135 @@ body.lt-prio-dragging *{ cursor:grabbing !important; }
 }
 .lt-fchip:hover{ color:var(--txt); border-color:var(--border-default); background:var(--surface-3); }
 .lt-fchip.on{ color:var(--lol-txt); background:var(--lol-soft); border-color:var(--lol-bd); font-weight:600; }
-.lt-fchip.owned-toggle.on{ color:var(--ok); background:var(--ok-soft); border-color:var(--ok-bd); }
-.lt-fsep{ width:1px; height:14px; background:var(--border-default); flex:none; margin:0 1px; }
 
-/* 经典方形小头像英雄网格（LOL 客户端风格，按需从本地 LCU 缓存至 Data/champion-icons） */
+/* 抽屉顶部紧凑横向已选队列小头像条（点击可快速移出） */
+.lt-drawer-queue{
+  flex:none; display:flex; align-items:center; gap:5px;
+  padding:4px 8px 4px 6px; border-radius:7px;
+  background:rgba(0,0,0,0.2); border:1px solid var(--border-subtle);
+  overflow-x:auto; overflow-y:hidden; scrollbar-width:none; min-height:36px;
+}
+.lt-drawer-queue::-webkit-scrollbar{ display:none; }
+.lt-drawer-queue[hidden]{ display:none; }
+.lt-dq-label{
+  flex:none; font-size:10px; color:var(--txt3); padding-right:2px; white-space:nowrap;
+}
+.lt-dq-item{
+  position:relative; flex:none; width:28px; height:28px; padding:0;
+  border-radius:5px; overflow:hidden; cursor:pointer;
+  border:1px solid var(--border-default); background:var(--surface-2);
+  display:grid; place-items:center; font-family:inherit;
+  transition:border-color .12s;
+}
+.lt-dq-item:hover:not(:disabled){ border-color:var(--err-bd); }
+.lt-dq-item:focus-visible{ outline:1.5px solid var(--lol); outline-offset:1px; }
+.lt-dq-item:disabled{ opacity:.55; cursor:default; }
+.lt-dq-fb{ font-size:10px; font-weight:600; color:var(--txt2); line-height:1; }
+.lt-dq-item img{
+  position:absolute; inset:0; width:100%; height:100%; object-fit:cover;
+  transform:scale(1.09); opacity:0; transition:opacity .12s ease;
+}
+.lt-dq-item img.loaded{ opacity:1; }
+.lt-dq-idx{
+  position:absolute; left:1px; top:1px; font-size:8.5px; font-weight:700; line-height:1.1;
+  font-family:var(--font-mono); font-variant-numeric:tabular-nums;
+  padding:0 2px; border-radius:2px; background:rgba(8,10,14,.82); color:var(--lol-txt);
+  z-index:2; pointer-events:none;
+}
+.lt-dq-del{
+  position:absolute; inset:0; display:grid; place-items:center;
+  background:rgba(18,12,14,.78); color:var(--err); font-size:12px; font-weight:700;
+  opacity:0; z-index:3; pointer-events:none; transition:opacity .12s;
+}
+.lt-dq-item:hover:not(:disabled) .lt-dq-del,
+.lt-dq-item:focus-visible:not(:disabled) .lt-dq-del{ opacity:1; }
+
+/* 紧凑正方形头像英雄网格（单层 54x54 固定盒 + grid-auto-rows:max-content，杜绝压扁与角标错位） */
 .lt-cand-list{
-  flex:1; min-height:0; display:grid; grid-template-columns:repeat(auto-fill,minmax(60px,1fr));
-  align-content:start; gap:7px; overflow-y:auto; padding:2px 3px 6px 1px;
+  flex:1; min-height:0; display:grid;
+  grid-template-columns:repeat(auto-fill,minmax(58px,1fr));
+  grid-auto-rows:max-content; align-content:start;
+  gap:8px 4px; overflow-y:auto; padding:2px 4px 8px 1px;
 }
 .lt-cand{
-  position:relative; display:block; width:100%; aspect-ratio:1/1; padding:2px;
-  border-radius:6px; border:1px solid var(--border-default); background:var(--surface-0);
-  color:var(--txt); cursor:pointer; font-family:inherit; min-width:0; overflow:hidden;
-  transition:border-color .14s, background .14s, opacity .14s;
+  display:flex; flex-direction:column; align-items:center; gap:3px;
+  width:100%; height:auto; padding:3px 1px 2px;
+  border-radius:7px; border:1px solid transparent; background:transparent;
+  color:var(--txt); cursor:pointer; font-family:inherit; min-width:0; box-sizing:border-box;
+  transition:background .12s, border-color .12s;
 }
-.lt-cand:hover:not(:disabled){ border-color:var(--lol); background:var(--surface-2); }
-.lt-cand:focus-visible{ outline:2px solid var(--lol); outline-offset:1px; }
-.lt-cand.in-queue{ border-color:var(--ok-bd); cursor:not-allowed; }
-.lt-cand.owned:not(.in-queue){ opacity:.72; }
-.lt-ava-frame{
-  position:relative; display:block; width:100%; height:100%; border-radius:4px; overflow:hidden;
-  background:var(--surface-2); box-shadow:inset 0 0 0 1px rgba(255,255,255,.08);
+.lt-cand:hover{ background:var(--surface-2); border-color:var(--border-default); }
+.lt-cand:focus-visible{ outline:1.5px solid var(--lol); outline-offset:0; }
+.lt-cand.in-queue:hover{ background:rgba(240,86,98,.08); border-color:rgba(240,86,98,.28); }
+.lt-ava-box{
+  position:relative; display:block; width:54px; height:54px; flex:none;
+  border-radius:6px; border:1.5px solid var(--border-default);
+  background:var(--surface-2); overflow:hidden; box-sizing:border-box;
+  transition:border-color .14s, box-shadow .14s;
+}
+.lt-cand:hover .lt-ava-box{ border-color:var(--lol); }
+.lt-cand.in-queue .lt-ava-box{
+  border-color:var(--ok);
+  box-shadow:0 0 0 1px rgba(62,207,142,.24);
+}
+.lt-cand.in-queue:hover .lt-ava-box,
+.lt-cand.in-queue:focus-visible .lt-ava-box{
+  border-color:var(--err-bd);
+  box-shadow:none;
 }
 .lt-ava-fb{
-  position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
-  padding:4px 3px 12px; text-align:center; font-size:10.5px; font-weight:600;
-  color:var(--txt2); line-height:1.2; word-break:break-word; overflow:hidden;
+  position:absolute; inset:0; display:grid; place-items:center; padding-bottom:8px; box-sizing:border-box;
+  font-size:14px; font-weight:600; color:var(--txt2); line-height:1; user-select:none;
 }
 .lt-ava-img{
-  position:absolute; inset:0; width:100%; height:100%; object-fit:cover;
-  transform:scale(1.09); opacity:0; z-index:1;
+  position:absolute; inset:0; width:100%; height:100%; object-fit:cover; display:block;
+  transform:scale(1.08); opacity:0; z-index:1;
   transition:transform .16s ease, opacity .14s ease, filter .14s ease;
 }
 .lt-ava-img.loaded{ opacity:1; }
-.lt-cand:hover:not(:disabled) .lt-ava-img.loaded{ transform:scale(1.14); }
-.lt-cand.in-queue .lt-ava-img{ filter:saturate(.35) brightness(.5); }
-.lt-cand .ico{
-  position:absolute; top:3px; right:3px; width:16px; height:16px; border-radius:4px;
-  display:grid; place-items:center; font-size:10.5px; font-weight:700; line-height:1;
-  opacity:0; z-index:2; pointer-events:none; transition:opacity .12s;
+.lt-cand:not(.in-queue):hover .lt-ava-img.loaded{ transform:scale(1.13); }
+.lt-cand.in-queue .lt-ava-img{ filter:saturate(.72) brightness(.64); }
+.lt-ava-add{
+  position:absolute; top:2px; right:2px; width:16px; height:16px; border-radius:4px;
+  display:grid; place-items:center; font-size:11px; font-weight:700; line-height:1;
+  opacity:0; z-index:3; pointer-events:none; transition:opacity .12s;
   background:rgba(217,166,72,.94); color:#14120E;
+  box-shadow:0 1px 3px rgba(0,0,0,.45);
 }
-.lt-cand:hover:not(:disabled) .ico,
-.lt-cand:focus-visible:not(:disabled) .ico{ opacity:1; }
-.lt-cand.in-queue .ico{
-  opacity:1; background:rgba(17,19,24,.9); color:var(--ok);
-  box-shadow:inset 0 0 0 1px var(--ok-bd);
+.lt-cand:not(.in-queue):hover .lt-ava-add,
+.lt-cand:not(.in-queue):focus-visible .lt-ava-add{ opacity:1; }
+.lt-ava-ord{
+  position:absolute; top:2px; right:2px; min-width:17px; height:16px; padding:0 4px;
+  border-radius:4px; display:inline-flex; align-items:center; justify-content:center;
+  box-sizing:border-box; z-index:3; pointer-events:none;
+  background:var(--ok); color:#0B120E;
+  font-family:var(--font-mono); font-variant-numeric:tabular-nums;
+  font-size:10px; font-weight:700; line-height:1;
+  box-shadow:0 1px 3px rgba(0,0,0,.45);
+  transition:background .12s, color .12s;
 }
-.lt-ava-bar{
-  position:absolute; left:0; right:0; bottom:0; padding:8px 3px 2px;
-  background:linear-gradient(to top, rgba(8,10,14,.94) 0%, rgba(8,10,14,.65) 58%, transparent 100%);
-  display:flex; align-items:center; justify-content:center; z-index:2; pointer-events:none;
+.lt-ava-ord .ord-del{ display:none; font-size:11.5px; font-weight:700; line-height:1; }
+.lt-cand.in-queue:hover .lt-ava-ord,
+.lt-cand.in-queue:focus-visible .lt-ava-ord{ background:var(--err); color:#fff; }
+.lt-cand.in-queue:hover .lt-ava-ord .ord-num,
+.lt-cand.in-queue:focus-visible .lt-ava-ord .ord-num{ display:none; }
+.lt-cand.in-queue:hover .lt-ava-ord .ord-del,
+.lt-cand.in-queue:focus-visible .lt-ava-ord .ord-del{ display:inline; }
+.lt-ava-price{
+  position:absolute; right:2px; bottom:2px; padding:0 3px; border-radius:3px;
+  background:rgba(8,10,14,.84); z-index:2; pointer-events:none;
+  font-family:var(--font-mono); font-variant-numeric:tabular-nums; font-size:9.5px;
+  font-weight:600; color:var(--be-txt); line-height:1.35; white-space:nowrap;
 }
-.lt-cand .p{
-  font-family:var(--font-mono); font-variant-numeric:tabular-nums; font-size:10px;
-  font-weight:600; color:var(--be-txt); line-height:1.1; white-space:nowrap;
+.lt-ava-name{
+  display:block; width:100%; max-width:100%;
+  font-size:10.5px; line-height:1.25; color:var(--txt2);
+  text-align:center; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  transition:color .12s;
 }
-.lt-cand.owned:not(.in-queue) .p{ color:var(--ok); }
-.lt-cand.in-queue .p{ color:var(--txt2); }
+.lt-cand:hover .lt-ava-name{ color:var(--txt); }
+.lt-cand.in-queue .lt-ava-name{ color:var(--ok); font-weight:500; }
+.lt-cand.in-queue:hover .lt-ava-name{ color:var(--err); }
 .lt-empty{ flex:1; display:flex; align-items:center; justify-content:center; font-size:11.5px; color:var(--txt3); text-align:center; padding:18px 10px; line-height:1.5; }
 
 /* 底部双行实时战报 / 可关闭结果回执卡 */
@@ -1327,12 +1369,11 @@ body.preview.backup-review .window{ flex-shrink:0; }
         </div>
       </section>
 
-      <!-- ================ LOL 自动化工具（双层头 + 内联确认卡 + 预算沙盘 + 2 列选人抽屉 + 实时战报） ================ -->
+      <!-- ================ LOL 自动化工具（实时同步 + 一键直达 + 预算沙盘 + 紧凑正方形选人抽屉） ================ -->
       <section class="page" id="page-lol-tools">
         <div class="page-head">
           <button type="button" class="lt-back-btn" id="closeLolTools" aria-label="返回英雄联盟">← 返回</button>
           <h1 id="lolToolsTitle">自动化工具</h1>
-          <button type="button" class="lt-refresh" id="lolToolsRefresh">↻ 刷新数据</button>
         </div>
         <div class="lt-topbar" aria-label="精萃余额与快捷操作">
           <div class="lt-asset-row">
@@ -1344,30 +1385,16 @@ body.preview.backup-review .window{ flex-shrink:0; }
             <span class="lt-unowned-meta" id="ltBuySub">暂无英雄库</span>
           </div>
           <div class="lt-top-actions">
-            <button type="button" class="lt-exec-btn blue" id="ltDisenchantBeBtn" title="自动开启英雄胶囊/魔法引擎，全部分解英雄碎片与永久英雄">转蓝 <span class="cnt" id="ltBeLootSub">—</span></button>
-            <button type="button" class="lt-exec-btn orange" id="ltDisenchantOeBtn" title="分解皮肤碎片、守卫、图标、表情等战利品（可跳过永恒星碑）">转橙 <span class="cnt" id="ltOeLootSub">—</span></button>
-            <button type="button" class="lt-exec-btn gold" id="ltBuyBtn" title="按下方优先队列仅使用蓝色精萃购买未拥有英雄">开始买英雄</button>
+            <button type="button" class="lt-exec-btn blue" id="ltDisenchantBeBtn" title="点击立即开启英雄胶囊/魔法引擎，并分解英雄碎片与永久英雄">转蓝 <span class="cnt" id="ltBeLootSub">—</span></button>
+            <button type="button" class="lt-exec-btn orange" id="ltDisenchantOeBtn" title="点击立即分解皮肤碎片、永恒星碑碎片、守卫、图标、表情等战利品">转橙 <span class="cnt" id="ltOeLootSub">—</span></button>
+            <button type="button" class="lt-exec-btn gold" id="ltBuyBtn" title="点击立即按下方优先队列仅使用蓝色精萃购买英雄">开始买英雄</button>
           </div>
         </div>
         <div class="lt-conn-warn" id="lolToolsConnWarn" hidden>未检测到运行中的 LOL 客户端，请先启动并登录客户端</div>
-        <div class="lt-confirm-card" id="ltConfirmCard" hidden>
-          <div class="lt-confirm-title"><span id="ltConfirmTitle">确认操作</span></div>
-          <div class="lt-confirm-body" id="ltConfirmBody"></div>
-          <label class="lt-confirm-check" id="ltSkipStatstonesWrap" hidden>
-            <input type="checkbox" id="ltSkipStatstones" checked>
-            <span>跳过永恒星碑碎片（保留珍藏）</span>
-          </label>
-          <div class="lt-confirm-warn" id="ltConfirmWarn" hidden></div>
-          <div class="lt-confirm-actions">
-            <button type="button" class="btn" id="ltConfirmCancel">取消</button>
-            <button type="button" class="lt-exec-btn gold" id="ltConfirmProceed">确认执行</button>
-          </div>
-        </div>
         <div class="lt-queue-card">
           <div class="lt-sec-head">
             <span class="lt-sec-title">买英雄优先队列 <span class="lt-stat-pill" id="ltPrioCount">0</span></span>
             <div class="lt-head-right">
-              <button type="button" class="lt-text-btn clean" id="ltCleanOwned" hidden>清理已拥有</button>
               <button type="button" class="lt-text-btn danger" id="ltClearPriority">清空</button>
               <button type="button" class="lt-exec-btn gold-outline" id="ltOpenPicker">+ 添加英雄</button>
             </div>
@@ -1407,7 +1434,7 @@ body.preview.backup-review .window{ flex-shrink:0; }
           </div>
           <div class="lt-prog-bar"><i id="ltProgressFill"></i></div>
         </div>
-        <!-- 全高选人抽屉：2 列舒展网格 + 仅未拥有 + 动态价格档位 + 角色定位 -->
+        <!-- 全高选人抽屉：紧凑正方形头像网格 + 下方小字名 + 横向已选小头像条 -->
         <div class="lt-drawer" id="ltPickerDrawer" hidden>
           <div class="lt-drawer-head">
             <span class="lt-drawer-title">添加英雄 <span class="lt-stat-pill" id="ltDrawerCount">队列 0</span></span>
@@ -1422,13 +1449,10 @@ body.preview.backup-review .window{ flex-shrink:0; }
             <button type="button" class="lt-sort-btn" id="ltPriceSort" title="切换按蓝色精萃价格升序或降序排列">价格 ↑</button>
           </div>
           <div class="lt-filter-rows">
-            <div class="lt-filter-row" aria-label="拥有与价格筛选">
-              <button type="button" class="lt-fchip owned-toggle on" id="ltOnlyUnowned" aria-pressed="true">仅未拥有</button>
-              <span class="lt-fsep" aria-hidden="true"></span>
-              <div id="ltPriceChips" style="display:contents"></div>
-            </div>
+            <div class="lt-filter-row" id="ltPriceChips" aria-label="价格筛选"></div>
             <div class="lt-filter-row" id="ltRoleChips" aria-label="角色定位筛选"></div>
           </div>
+          <div class="lt-drawer-queue" id="ltDrawerQueueStrip" hidden aria-label="已加入优先队列"></div>
           <div class="lt-cand-list" id="ltChampCandidates"></div>
         </div>
       </section>
@@ -1842,9 +1866,9 @@ function render(){
   const p = curPage();
   if(p !== 'lol-tools' && typeof ltFinishDrag === 'function'){
     closeLolPicker();
-    if(typeof closeLolConfirm === 'function') closeLolConfirm();
     ltFinishDrag(false);
     flushLolToolsConfig();
+    if(typeof stopLolToolsLiveSync === 'function') stopLolToolsLiveSync();
   }
   if(typeof closeAccountMenu === 'function') closeAccountMenu();
   if(typeof closeLolCopyMenu === 'function') closeLolCopyMenu();
@@ -1860,6 +1884,7 @@ function render(){
   if(p==='lol-tools'){
     renderLolToolsControls();
     renderLolPriorityList();
+    if(typeof startLolToolsLiveSync === 'function') startLolToolsLiveSync();
   }
 }
 /* ---------- 左侧导航长按拖拽排序（2026-09-29，手机式交互） ----------
@@ -3754,11 +3779,8 @@ const lolToolsState = {
   lastResult: null,
   priceAsc: true,
   drawerOpen: false,
-  onlyUnowned: true,
   priceFilter: null,
   roleFilter: 'all',
-  confirmKind: null, // 'buy' | 'be' | 'oe' | null
-  skipStatstones: true,
   blueEssence: null,
   orangeEssence: null,
   champions: [],
@@ -3933,7 +3955,7 @@ function computeBuyPlan(){
       statusById.set(id, { kind: 'buyable' });
     } else if(price > 0){
       const diff = price - remain;
-      statusById.set(id, { kind: 'short', diff });
+      statusById.set(id, { kind: 'short', diff, blocker: !!lolToolsState.stopOnUnaffordable });
       if(lolToolsState.stopOnUnaffordable){
         stoppedAtPriority = true;
         blockingShortfall = diff;
@@ -4002,11 +4024,10 @@ function setLolClientRunning(running){
   updateLolToolsEntryBadge();
   if($('page-lol-tools').classList.contains('show')){
     if(!lolToolsState.clientRunning){
-      closeLolConfirm();
       renderLolToolsControls();
       renderLolPriorityList();
     } else if(!prev){
-      refreshLolTools();
+      refreshLolTools({ silent: true });
     }
   }
 }
@@ -4039,89 +4060,6 @@ function resetLtClearConfirm(){
   }
 }
 
-function closeLolConfirm(){
-  lolToolsState.confirmKind = null;
-  const card = $('ltConfirmCard');
-  if(card) card.hidden = true;
-}
-
-function renderLolConfirmCard(){
-  const card = $('ltConfirmCard');
-  if(!card) return;
-  const kind = lolToolsState.confirmKind;
-  if(!kind || !isLolToolsReady() || lolToolsState.running){
-    card.hidden = true;
-    return;
-  }
-  card.hidden = false;
-  card.dataset.kind = kind;
-  const titleEl = $('ltConfirmTitle');
-  const bodyEl = $('ltConfirmBody');
-  const warnEl = $('ltConfirmWarn');
-  const skipWrap = $('ltSkipStatstonesWrap');
-  const skipCb = $('ltSkipStatstones');
-  const proceedBtn = $('ltConfirmProceed');
-  skipWrap.hidden = kind !== 'oe';
-  warnEl.hidden = true;
-  proceedBtn.className = 'lt-exec-btn ' + (kind === 'be' ? 'blue' : kind === 'oe' ? 'orange' : 'gold');
-
-  if(kind === 'buy'){
-    const plan = computeBuyPlan();
-    titleEl.textContent = '确认自动买英雄';
-    if(plan.totalBought > 0){
-      const names = plan.planItems.slice(0, 4).map(c => c._short || c.name).join('、');
-      const more = plan.planItems.length > 4 ? ` 等共 ${plan.totalBought} 位` : `（共 ${plan.totalBought} 位）`;
-      bodyEl.textContent = `本次预计购入 ${names}${more}，消耗 ${plan.totalCost.toLocaleString('en-US')} 蓝精萃，预计剩余 ${plan.remainBe.toLocaleString('en-US')} BE。`;
-      proceedBtn.textContent = `确认购买 (${plan.totalBought} 位)`;
-      proceedBtn.disabled = false;
-    } else {
-      bodyEl.textContent = plan.stoppedAtPriority
-        ? `当前蓝精萃不足以购买首位优先英雄「${plan.blockingName}」（差 ${plan.blockingShortfall.toLocaleString('en-US')} BE），已按策略保护预算不扣费。`
-        : plan.unownedTotal === 0
-          ? '当前已拥有全部英雄，无需购买。'
-          : '当前蓝精萃不足以购买任何未拥有英雄。';
-      proceedBtn.textContent = '无可购买英雄';
-      proceedBtn.disabled = true;
-    }
-  } else if(kind === 'be'){
-    const caps = lolToolsState.beCapsuleCount;
-    const shards = lolToolsState.beShardCount;
-    const perms = lolToolsState.bePermCount;
-    const total = caps + shards + perms;
-    const exp = lolToolsState.beExpectedEssence;
-    titleEl.textContent = '确认战利品转蓝精萃';
-    let desc = `将开启英雄胶囊 ${caps} 个，分解英雄碎片 ${shards} 个、永久英雄 ${perms} 个。`;
-    if(exp != null){
-      desc += ` 保底预计 +${Number(exp).toLocaleString('en-US')} BE${caps > 0 ? '（不含胶囊随机产出）' : ''}。`;
-    }
-    bodyEl.textContent = desc;
-    warnEl.hidden = false;
-    warnEl.textContent = '开启与分解操作不可撤销，仅处理英雄类战利品。';
-    proceedBtn.textContent = total > 0 ? `确认转蓝 (${total} 件)` : '无可转蓝战利品';
-    proceedBtn.disabled = total === 0;
-  } else if(kind === 'oe'){
-    skipCb.checked = !!lolToolsState.skipStatstones;
-    const skins = lolToolsState.oeSkinShardCount;
-    const stats = lolToolsState.oeStatstoneCount;
-    const others = lolToolsState.oeOtherCount;
-    const activeCount = lolToolsState.skipStatstones ? (skins + others) : (skins + stats + others);
-    const expVal = lolToolsState.skipStatstones
-      ? (lolToolsState.oeExpectedEssenceNoStatstones ?? lolToolsState.oeExpectedEssence)
-      : lolToolsState.oeExpectedEssence;
-    titleEl.textContent = '确认战利品转橙精萃';
-    let desc = `皮肤碎片 ${skins} 个 · 永恒星碑碎片 ${stats} 个 · 其他 ${others} 个；本次将分解 ${activeCount} 件`;
-    if(expVal != null){
-      desc += `，预计获得 +${Number(expVal).toLocaleString('en-US')} OE`;
-    }
-    desc += '。';
-    bodyEl.textContent = desc;
-    warnEl.hidden = false;
-    warnEl.textContent = '分解不可撤销！请确认是否跳过永恒星碑碎片后再继续。';
-    proceedBtn.textContent = activeCount > 0 ? `确认转橙 (${activeCount} 件)` : '无可转橙战利品';
-    proceedBtn.disabled = activeCount === 0;
-  }
-}
-
 function renderLolToolsControls(){
   const ready = isLolToolsReady();
   const busy = lolToolsState.running;
@@ -4132,7 +4070,7 @@ function renderLolToolsControls(){
     const st = lolToolsState.clientState === 'launching' || lolToolsState.clientRunning ? 'launching' : 'disconnected';
     warn.dataset.state = st;
     warn.textContent = st === 'launching'
-      ? (lolToolsState.clientError || 'LOL 客户端正在启动或大厅未就绪，请进入大厅后点击刷新')
+      ? (lolToolsState.clientError || 'LOL 客户端正在启动或大厅未就绪，进入大厅后自动同步')
       : '未检测到运行中的 LOL 客户端；离线时仍可编辑优先队列';
   }
   $('ltBeVal').textContent = (ready && lolToolsState.blueEssence != null) ? Number(lolToolsState.blueEssence).toLocaleString('en-US') : '—';
@@ -4156,10 +4094,9 @@ function renderLolToolsControls(){
   $('ltBuyBtn').disabled = !ready || busy;
   $('ltDisenchantBeBtn').disabled = !ready || busy;
   $('ltDisenchantOeBtn').disabled = !ready || busy;
-  $('ltBuyBtn').title = ready ? '按下方优先队列仅使用蓝色精萃购买未拥有英雄' : '请先启动并登录 LOL 客户端进入大厅';
-  $('ltDisenchantBeBtn').title = ready ? '自动开启英雄胶囊/魔法引擎，全部分解英雄碎片与永久英雄' : '请先启动并登录 LOL 客户端进入大厅';
-  $('ltDisenchantOeBtn').title = ready ? '分解皮肤碎片、永恒星碑碎片、守卫、图标、表情等' : '请先启动并登录 LOL 客户端进入大厅';
-  $('lolToolsRefresh').disabled = lolToolsState.loading || busy;
+  $('ltBuyBtn').title = ready ? '点击立即按下方优先队列仅使用蓝色精萃购买英雄' : '请先启动并登录 LOL 客户端进入大厅';
+  $('ltDisenchantBeBtn').title = ready ? '点击立即开启英雄胶囊/魔法引擎，并分解英雄碎片与永久英雄' : '请先启动并登录 LOL 客户端进入大厅';
+  $('ltDisenchantOeBtn').title = ready ? '点击立即分解皮肤碎片、永恒星碑碎片、守卫、图标、表情等战利品' : '请先启动并登录 LOL 客户端进入大厅';
 
   // 运行期间及初始配置加载完成前锁定队列编辑与策略开关
   $('ltOpenPicker').disabled = locked;
@@ -4174,7 +4111,6 @@ function renderLolToolsControls(){
 
   if(locked) resetLtClearConfirm();
   updateLolToolsEntryBadge();
-  renderLolConfirmCard();
 }
 
 let ltSaveTimer = null;
@@ -4220,6 +4156,38 @@ const LT_ACT_SVGS = {
   del: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true"><path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/></svg>',
 };
 
+/* 渲染抽屉内横向已选队列小头像条（点击即移出） */
+function renderLolDrawerQueueStrip(){
+  const strip = $('ltDrawerQueueStrip');
+  if(!strip) return;
+  const list = lolToolsState.priority;
+  if(!list.length){
+    strip.hidden = true;
+    strip.innerHTML = '';
+    return;
+  }
+  const byId = new Map(lolToolsState.champions.map(c => [c.id, c]));
+  const locked = !canEditLolQueue();
+  strip.hidden = false;
+  strip.innerHTML = `<span class="lt-dq-label">已选</span>` + list.map((id, idx) => {
+    const c = byId.get(id);
+    const shortName = c ? (c._short || c.name) : `#${id}`;
+    const fbChar = (shortName || '?').slice(0, 1);
+    const iconUrl = champIconUrl(id);
+    const imgHtml = iconUrl
+      ? `<img src="${esc(iconUrl)}" alt="" loading="lazy" decoding="async" onload="this.classList.add('loaded')" onerror="this.style.display='none'">`
+      : '';
+    const tip = `第 ${idx + 1} 位：${shortName}（点击移出队列）`;
+    return `<button type="button" class="lt-dq-item" data-id="${id}" ${locked?'disabled':''} title="${esc(tip)}" aria-label="${esc(tip)}">
+      <span class="lt-dq-fb" aria-hidden="true">${esc(fbChar)}</span>${imgHtml}<span class="lt-dq-idx">${idx + 1}</span><span class="lt-dq-del" aria-hidden="true">×</span>
+    </button>`;
+  }).join('');
+}
+
+/* DOM 防闪烁签名缓存：后台静默轮询数据无变化时不重建列表，保留滚动/焦点/悬停 */
+let ltLastPrioSig = '';
+let ltLastCandSig = '';
+
 /* 拆分渲染 1：仅渲染优先队列与预算沙盘（支持精准焦点恢复） */
 function renderLolPriorityList(opts = {}){
   const byId = new Map(lolToolsState.champions.map(c => [c.id, c]));
@@ -4233,13 +4201,6 @@ function renderLolPriorityList(opts = {}){
   $('ltDrawerCount').textContent = `队列 ${lolToolsState.priority.length}`;
   $('ltClearPriority').disabled = locked || lolToolsState.priority.length === 0;
   if(!lolToolsState.priority.length) resetLtClearConfirm();
-
-  // 清理已拥有按钮（仅当队列中存在已拥有英雄时显示）
-  const ownedInQueue = lolToolsState.priority.filter(id => byId.get(id)?.owned).length;
-  const cleanBtn = $('ltCleanOwned');
-  cleanBtn.hidden = ownedInQueue === 0;
-  cleanBtn.disabled = locked;
-  if(ownedInQueue > 0) cleanBtn.textContent = `清理已拥有 (${ownedInQueue})`;
 
   // 预算沙盘实时摘要
   const summaryEl = $('ltBudgetSummary');
@@ -4257,6 +4218,20 @@ function renderLolPriorityList(opts = {}){
 
   prioEl.classList.toggle('single', lolToolsState.priority.length <= 1);
   prioEl.classList.toggle('locked', locked);
+  const nextPrioSig = [
+    locked ? '1' : '0',
+    hasTauri && !lolToolsState.configLoaded ? '0' : '1',
+    opts.flashId ?? '',
+    ...lolToolsState.priority.map(id => {
+      const c = byId.get(id);
+      const st = plan.statusById.get(id);
+      return `${id}:${c ? (c.be_price || 0) : ''}:${c ? (c._short || c.name) : ''}:${st?.kind || ''}:${st?.diff || 0}:${st?.blocker ? 1 : 0}`;
+    })
+  ].join('|');
+  if(opts.silent && nextPrioSig === ltLastPrioSig && prioEl.childElementCount > 0){
+    return;
+  }
+  ltLastPrioSig = nextPrioSig;
   if(!lolToolsState.priority.length){
     prioEl.innerHTML = hasTauri && !lolToolsState.configLoaded
       ? '<div class="lt-empty">正在读取已保存的优先队列…</div>'
@@ -4265,31 +4240,35 @@ function renderLolPriorityList(opts = {}){
     prioEl.innerHTML = lolToolsState.priority.map((id, idx) => {
       const c = byId.get(id);
       const name = c ? (c._short || c.name) : `英雄 #${id}`;
-      const fullTitle = c ? c.name : name;
-      const price = c ? `${c.be_price} BE` : '';
+      const price = c ? `${Number(c.be_price || 0).toLocaleString('en-US')} BE` : '';
       const st = plan.statusById.get(id);
       let statusHtml = '';
-      if(st?.kind === 'owned'){
-        statusHtml = '<span class="lt-owned-tag">已拥有</span>';
-      } else if(st?.kind === 'buyable'){
+      let shortNote = '';
+      if(st?.kind === 'buyable'){
         statusHtml = '<span class="lt-plan-tag buyable">本次可买</span>';
       } else if(st?.kind === 'short'){
-        statusHtml = `<span class="lt-plan-tag short">差 ${Number(st.diff || 0).toLocaleString('en-US')} BE</span>`;
+        const diffText = `差 ${Number(st.diff || 0).toLocaleString('en-US')} BE`;
+        shortNote = `（${diffText}）`;
+        if(st.blocker){
+          statusHtml = `<span class="lt-plan-tag short">${diffText}</span>`;
+        }
       }
+      const fullTitle = (c ? c.name : name) + shortNote;
+      const idxCls = idx < 3 ? ' top3' : '';
+      const priceCls = st?.kind === 'short' ? ' dim' : '';
       const flash = opts.flashId === id ? ' flash' : '';
-      const ownedCls = c?.owned ? ' is-owned' : '';
       const iconUrl = champIconUrl(id);
       const fbChar = (name || '?').slice(0, 1);
       const imgHtml = iconUrl
         ? `<img src="${esc(iconUrl)}" alt="" loading="lazy" decoding="async" onload="this.classList.add('loaded')" onerror="this.style.display='none'">`
         : '';
-      return `<div class="lt-prio-item${flash}${ownedCls}" data-idx="${idx}" data-id="${id}">
+      return `<div class="lt-prio-item${flash}" data-idx="${idx}" data-id="${id}" title="${esc(fullTitle)}">
         <span class="lt-drag-grip" aria-hidden="true">⋮⋮</span>
-        <span class="lt-prio-idx">${idx + 1}</span>
+        <span class="lt-prio-idx${idxCls}">${idx + 1}</span>
         <span class="lt-prio-ava" aria-hidden="true"><span class="lt-prio-ava-fb">${esc(fbChar)}</span>${imgHtml}</span>
         <span class="lt-prio-name" title="${esc(fullTitle)}">${esc(name)}</span>
         ${statusHtml}
-        <span class="lt-prio-price">${esc(price)}</span>
+        <span class="lt-prio-price${priceCls}">${esc(price)}</span>
         <span class="lt-mini-btns">
           <button type="button" data-act="top" data-idx="${idx}" ${(locked || idx===0)?'disabled':''} aria-label="置顶" title="置顶">${LT_ACT_SVGS.top}</button>
           <button type="button" data-act="up" data-idx="${idx}" ${(locked || idx===0)?'disabled':''} aria-label="上移" title="上移">${LT_ACT_SVGS.up}</button>
@@ -4318,16 +4297,11 @@ function renderLolPriorityList(opts = {}){
       target?.focus();
     }
   }
-  renderLolConfirmCard();
+  renderLolDrawerQueueStrip();
 }
 
 /* 抽屉动态价格档位芯片与角色定位芯片 */
 function renderLolDrawerFilters(){
-  const onlyBtn = $('ltOnlyUnowned');
-  if(onlyBtn){
-    onlyBtn.classList.toggle('on', !!lolToolsState.onlyUnowned);
-    onlyBtn.setAttribute('aria-pressed', String(!!lolToolsState.onlyUnowned));
-  }
   const uniquePrices = [...new Set(
     lolToolsState.champions.map(c => Number(c.be_price || 0)).filter(p => p > 0)
   )].sort((a, b) => a - b);
@@ -4354,12 +4328,10 @@ function getFilteredCandidates(){
   const rawQ = $('ltChampSearch').value || '';
   const asc = lolToolsState.priceAsc;
   return lolToolsState.champions.filter(c => {
-    if(lolToolsState.onlyUnowned && c.owned) return false;
     if(lolToolsState.priceFilter != null && Number(c.be_price || 0) !== lolToolsState.priceFilter) return false;
     if(lolToolsState.roleFilter !== 'all' && !c._roles.has(lolToolsState.roleFilter)) return false;
     return matchChampFuzzy(c, rawQ);
   }).sort((a, b) => {
-    if(!!a.owned !== !!b.owned) return a.owned ? 1 : -1;
     if(a.be_price !== b.be_price) return asc ? (a.be_price - b.be_price) : (b.be_price - a.be_price);
     return a.id - b.id;
   });
@@ -4371,11 +4343,25 @@ function renderLolCandidates(opts = {}){
   $('ltPriceSort').textContent = lolToolsState.priceAsc ? '价格 ↑' : '价格 ↓';
   const rawQ = $('ltChampSearch').value || '';
   $('ltChampSearchClear').hidden = rawQ.length === 0;
-  renderLolDrawerFilters();
 
   const candEl = $('ltChampCandidates');
+  const nextCandSig = [
+    rawQ.trim().toLowerCase(),
+    lolToolsState.priceAsc ? '1' : '0',
+    lolToolsState.priceFilter ?? '',
+    lolToolsState.roleFilter,
+    lolToolsState.priority.join(','),
+    lolToolsState.champions.map(c => `${c.id}:${c.be_price}:${c._short || c.name}`).join(','),
+  ].join('|');
+  if(opts.silent && nextCandSig === ltLastCandSig && candEl.childElementCount > 0){
+    return;
+  }
+  ltLastCandSig = nextCandSig;
+  renderLolDrawerFilters();
+  renderLolDrawerQueueStrip();
+
   const prevCandScroll = candEl.scrollTop;
-  const pickedSet = new Set(lolToolsState.priority);
+  const orderById = new Map(lolToolsState.priority.map((id, idx) => [id, idx + 1]));
   const filtered = getFilteredCandidates();
 
   if(!lolToolsState.champions.length){
@@ -4384,21 +4370,25 @@ function renderLolCandidates(opts = {}){
     candEl.innerHTML = '<div class="lt-empty" style="grid-column:1/-1">当前筛选条件下无匹配英雄（支持中文、全拼、首字母）</div>';
   } else {
     candEl.innerHTML = filtered.map(c => {
-      const inQueue = pickedSet.has(c.id);
+      const ord = orderById.get(c.id) || 0;
+      const inQueue = ord > 0;
       const shortName = c._short || c.name;
-      const tag = inQueue ? '已加' : (c.owned ? '已有' : `${c.be_price}`);
-      const tip = `${c.name} · ${c.owned ? '已拥有' : c.be_price + ' 蓝精萃'}${inQueue ? '（已在优先队列）' : ''}`;
+      const fbChar = (shortName || '?').slice(0, 1);
+      const tip = `${c.name} · ${c.be_price} 蓝精萃${inQueue ? `（优先队列第 ${ord} 位，点击移出）` : '（点击加入优先队列）'}`;
       const iconUrl = champIconUrl(c.id);
       const imgHtml = iconUrl
         ? `<img class="lt-ava-img" src="${esc(iconUrl)}" alt="" loading="lazy" decoding="async" onload="this.classList.add('loaded')" onerror="this.style.display='none'">`
         : '';
-      return `<button type="button" class="lt-cand${inQueue?' in-queue':''}${c.owned?' owned':''}" data-id="${c.id}" ${inQueue?'disabled':''} title="${esc(tip)}" aria-label="${esc(tip)}">
-        <span class="lt-ava-frame">
-          <span class="lt-ava-fb">${esc(shortName)}</span>
+      const badgeHtml = inQueue
+        ? `<span class="lt-ava-ord" aria-hidden="true"><span class="ord-num">${ord}</span><span class="ord-del">×</span></span>`
+        : `<span class="lt-ava-add" aria-hidden="true">+</span><span class="lt-ava-price" aria-hidden="true">${esc(String(c.be_price))}</span>`;
+      return `<button type="button" class="lt-cand${inQueue?' in-queue':''}" data-id="${c.id}" aria-pressed="${inQueue?'true':'false'}" title="${esc(tip)}" aria-label="${esc(tip)}">
+        <span class="lt-ava-box" aria-hidden="true">
+          <span class="lt-ava-fb">${esc(fbChar)}</span>
           ${imgHtml}
-          <span class="ico" aria-hidden="true">${inQueue?'✓':'+'}</span>
-          <span class="lt-ava-bar"><span class="p">${esc(tag)}</span></span>
+          ${badgeHtml}
         </span>
+        <span class="lt-ava-name">${esc(shortName)}</span>
       </button>`;
     }).join('');
   }
@@ -4502,6 +4492,23 @@ function recordHandledRunId(runId){
   }
 }
 
+function syncLiveEssenceFromProgress(p){
+  if(!p || p.remaining_essence == null) return;
+  const val = Number(p.remaining_essence);
+  if(!Number.isFinite(val)) return;
+  const taskName = String(p.task || lolToolsState.lastTaskCommand || '');
+  if(taskName.includes('oe') || taskName.includes('橙')){
+    lolToolsState.orangeEssence = val;
+  } else {
+    lolToolsState.blueEssence = val;
+  }
+}
+
+let ltPostTaskTimer = null;
+function clearLtPostTaskTimer(){
+  if(ltPostTaskTimer){ clearTimeout(ltPostTaskTimer); ltPostTaskTimer = null; }
+}
+
 function applyLolToolsProgress(p){
   if(!p) return;
   const wasRunning = lolToolsState.running;
@@ -4512,7 +4519,7 @@ function applyLolToolsProgress(p){
     lolToolsState.lastResult = null;
     if(runIdKey) lolToolsState.activeRunId = runIdKey;
     if(p.stopping) lolToolsState.stopping = true;
-    closeLolConfirm();
+    syncLiveEssenceFromProgress(p);
     renderLolProgressCard(p);
     renderLolToolsControls();
     if(!wasRunning) renderLolPriorityList();
@@ -4530,6 +4537,7 @@ function applyLolToolsProgress(p){
   lolToolsState.running = false;
   lolToolsState.stopping = false;
   lolToolsState.activeRunId = null;
+  syncLiveEssenceFromProgress(p);
 
   const failed = Number(p.failed || 0);
   const succeeded = Number(p.succeeded || 0);
@@ -4564,7 +4572,14 @@ function applyLolToolsProgress(p){
   renderLolPriorityList();
   if(p.finished || wasRunning){
     toast(p.message || lolToolsState.lastResult.message, failed > 0 ? 'err' : 'ok');
-    refreshLolTools();
+    refreshLolTools({ silent: true });
+    clearLtPostTaskTimer();
+    ltPostTaskTimer = setTimeout(() => {
+      ltPostTaskTimer = null;
+      if($('page-lol-tools').classList.contains('show') && !lolToolsState.running){
+        refreshLolTools({ silent: true });
+      }
+    }, 900);
   }
 }
 
@@ -4602,11 +4617,40 @@ async function loadLolToolsLocalConfig(){
 
 let ltRefreshSeq = 0;
 let ltRefreshPending = false;
+let ltPendingSilent = false;
 let ltPendingRenderAfterDrag = false;
-async function refreshLolTools(){
+let ltLiveSyncTimer = null;
+let ltLiveSyncActive = false;
+
+function scheduleLolToolsLiveSync(){
+  if(ltLiveSyncTimer){ clearTimeout(ltLiveSyncTimer); ltLiveSyncTimer = null; }
+  if(!ltLiveSyncActive || !$('page-lol-tools').classList.contains('show') || document.hidden) return;
+  const interval = isLolToolsReady() ? 3000 : 1800;
+  ltLiveSyncTimer = setTimeout(async () => {
+    ltLiveSyncTimer = null;
+    if(!ltLiveSyncActive || !$('page-lol-tools').classList.contains('show') || document.hidden) return;
+    if(!lolToolsState.running && !(ltDrag && ltDrag.started)){
+      await refreshLolTools({ silent: true });
+    }
+    scheduleLolToolsLiveSync();
+  }, interval);
+}
+function startLolToolsLiveSync(){
+  ltLiveSyncActive = true;
+  scheduleLolToolsLiveSync();
+}
+function stopLolToolsLiveSync(){
+  ltLiveSyncActive = false;
+  if(ltLiveSyncTimer){ clearTimeout(ltLiveSyncTimer); ltLiveSyncTimer = null; }
+  clearLtPostTaskTimer();
+}
+
+async function refreshLolTools(opts = {}){
   if(!hasTauri) return;
+  const silent = !!opts.silent;
   if(lolToolsState.loading){
     ltRefreshPending = true;
+    ltPendingSilent = ltPendingSilent && silent;
     return;
   }
   const seq = ++ltRefreshSeq;
@@ -4676,17 +4720,19 @@ async function refreshLolTools(){
     if(ltDrag?.started){
       ltPendingRenderAfterDrag = true;
     } else {
-      renderLolPriorityList();
-      if(lolToolsState.drawerOpen) renderLolCandidates();
+      renderLolPriorityList({ silent });
+      if(lolToolsState.drawerOpen) renderLolCandidates({ silent });
     }
   } catch(e){
-    if(seq === ltRefreshSeq) toast('读取 LOL 客户端数据失败：' + errText(e), 'err');
+    if(seq === ltRefreshSeq && !silent) toast('读取 LOL 客户端数据失败：' + errText(e), 'err');
   } finally {
     lolToolsState.loading = false;
     renderLolToolsControls();
     if(ltRefreshPending){
+      const nextSilent = ltPendingSilent;
       ltRefreshPending = false;
-      refreshLolTools();
+      ltPendingSilent = true;
+      refreshLolTools({ silent: nextSilent });
     }
   }
 }
@@ -4694,7 +4740,6 @@ async function refreshLolTools(){
 function openLolPicker(){
   if(!canEditLolQueue()) return;
   resetLtClearConfirm();
-  closeLolConfirm();
   lolToolsState.drawerOpen = true;
   $('ltPickerDrawer').hidden = false;
   renderLolCandidates({ resetCandScroll: true });
@@ -4706,28 +4751,28 @@ function closeLolPicker(){
 }
 async function openLolTools(){
   closeLolPicker();
-  closeLolConfirm();
   resetLtClearConfirm();
   if(!lolToolsState.running && !lolToolsState.lastResult) $('ltProgressBox').hidden = true;
   if(location.hash !== '#lol-tools') location.hash = 'lol-tools';
   else render();
   if(!lolToolsState.configLoaded) await loadLolToolsLocalConfig();
-  refreshLolTools();
+  await refreshLolTools({ silent: true });
+  startLolToolsLiveSync();
 }
 function closeLolTools(){
   closeLolPicker();
-  closeLolConfirm();
   resetLtClearConfirm();
   ltFinishDrag(false);
   flushLolToolsConfig();
+  stopLolToolsLiveSync();
   if(location.hash !== '#lol') location.hash = 'lol';
   else render();
 }
 
 async function runLolToolAction(command, args = undefined){
   if(!hasTauri || lolToolsState.running || !isLolToolsReady()) return;
-  closeLolConfirm();
   resetLtClearConfirm();
+  clearLtPostTaskTimer();
   await flushLolToolsConfig();
   lolToolsState.running = true;
   lolToolsState.stopping = false;
@@ -4777,16 +4822,6 @@ async function runLolToolAction(command, args = undefined){
   }
 }
 
-function toggleLolConfirm(kind){
-  if(lolToolsState.running || !isLolToolsReady()) return;
-  if(lolToolsState.confirmKind === kind){
-    closeLolConfirm();
-    return;
-  }
-  lolToolsState.confirmKind = kind;
-  renderLolConfirmCard();
-}
-
 $('openLolTools').addEventListener('click', openLolTools);
 $('closeLolTools').addEventListener('click', closeLolTools);
 $('ltOpenPicker').addEventListener('click', openLolPicker);
@@ -4795,21 +4830,20 @@ $('ltPriceSort').addEventListener('click', () => {
   lolToolsState.priceAsc = !lolToolsState.priceAsc;
   renderLolCandidates({ resetCandScroll: true });
 });
-$('lolToolsRefresh').addEventListener('click', refreshLolTools);
-$('ltBuyBtn').addEventListener('click', () => toggleLolConfirm('buy'));
-$('ltDisenchantBeBtn').addEventListener('click', () => toggleLolConfirm('be'));
-$('ltDisenchantOeBtn').addEventListener('click', () => toggleLolConfirm('oe'));
-$('ltSkipStatstones').addEventListener('change', function(){
-  lolToolsState.skipStatstones = !!this.checked;
-  renderLolConfirmCard();
-});
-$('ltConfirmCancel').addEventListener('click', closeLolConfirm);
-$('ltConfirmProceed').addEventListener('click', () => {
-  const kind = lolToolsState.confirmKind;
-  if(kind === 'buy') runLolToolAction('lol_tools_buy_champions');
-  else if(kind === 'be') runLolToolAction('lol_tools_disenchant_be');
-  else if(kind === 'oe') runLolToolAction('lol_tools_disenchant_oe', { skipStatstones: !!lolToolsState.skipStatstones });
-});
+$('ltBuyBtn').addEventListener('click', () => runLolToolAction('lol_tools_buy_champions'));
+$('ltDisenchantBeBtn').addEventListener('click', () => runLolToolAction('lol_tools_disenchant_be'));
+$('ltDisenchantOeBtn').addEventListener('click', () => runLolToolAction('lol_tools_disenchant_oe', { skipStatstones: false }));
+
+function onLolToolsWake(){
+  if($('page-lol-tools').classList.contains('show') && !document.hidden){
+    if(!lolToolsState.running) refreshLolTools({ silent: true });
+    startLolToolsLiveSync();
+  } else {
+    if(ltLiveSyncTimer){ clearTimeout(ltLiveSyncTimer); ltLiveSyncTimer = null; }
+  }
+}
+window.addEventListener('focus', onLolToolsWake);
+document.addEventListener('visibilitychange', onLolToolsWake);
 $('ltStopBtn').addEventListener('click', async () => {
   if(!lolToolsState.running || lolToolsState.stopping) return;
   lolToolsState.stopping = true;
@@ -4849,20 +4883,6 @@ $('ltStopUnaffordable').addEventListener('keydown', e => {
   if(e.key === 'Enter' || e.key === ' '){ e.preventDefault(); toggleStopUnaffordable(); }
 });
 
-$('ltCleanOwned').addEventListener('click', () => {
-  if(!canEditLolQueue()) return;
-  const byId = new Map(lolToolsState.champions.map(c => [c.id, c]));
-  const before = lolToolsState.priority.length;
-  lolToolsState.priority = lolToolsState.priority.filter(id => !byId.get(id)?.owned);
-  const removed = before - lolToolsState.priority.length;
-  if(removed > 0){
-    renderLolPriorityList();
-    if(lolToolsState.drawerOpen) renderLolCandidates();
-    saveLolToolsConfig();
-    toast(`已清理 ${removed} 位已拥有英雄`, 'ok');
-  }
-});
-
 /* 清空优先队列：两步内联确认（3s 自动复原） */
 $('ltClearPriority').addEventListener('click', () => {
   if(!canEditLolQueue() || !lolToolsState.priority.length) return;
@@ -4894,6 +4914,8 @@ $('ltChampSearch').addEventListener('keydown', e => {
   lolToolsState.priority.push(first.id);
   renderLolPriorityList({ scrollPrioBottom: true, flashId: first.id });
   renderLolCandidates();
+  const strip = $('ltDrawerQueueStrip');
+  if(strip && !strip.hidden) strip.scrollLeft = strip.scrollWidth;
   saveLolToolsConfig();
   toast(`已加入优先队列：${first._short || first.name}`, 'ok');
 });
@@ -4901,10 +4923,6 @@ $('ltChampSearchClear').addEventListener('click', () => {
   $('ltChampSearch').value = '';
   renderLolCandidates({ resetCandScroll: true });
   $('ltChampSearch').focus();
-});
-$('ltOnlyUnowned').addEventListener('click', () => {
-  lolToolsState.onlyUnowned = !lolToolsState.onlyUnowned;
-  renderLolCandidates({ resetCandScroll: true });
 });
 $('ltPriceChips').addEventListener('click', e => {
   const btn = e.target.closest('button[data-price]');
@@ -4919,8 +4937,8 @@ $('ltRoleChips').addEventListener('click', e => {
   lolToolsState.roleFilter = btn.dataset.role || 'all';
   renderLolCandidates({ resetCandScroll: true });
 });
-/* 筛选条支持滚轮优雅横滑（多动态价格档位时不换行、不挤压下方英雄列表） */
-document.querySelectorAll('#ltPickerDrawer .lt-filter-row').forEach(row => {
+/* 筛选条与抽屉已选队列小头像条支持滚轮优雅横滑 */
+document.querySelectorAll('#ltPickerDrawer .lt-filter-row, #ltDrawerQueueStrip').forEach(row => {
   row.addEventListener('wheel', e => {
     if(row.scrollWidth > row.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)){
       e.preventDefault();
@@ -4929,16 +4947,39 @@ document.querySelectorAll('#ltPickerDrawer .lt-filter-row').forEach(row => {
   }, { passive: false });
 });
 
-/* 单向加入：仅允许未入队项加入优先队列 */
-$('ltChampCandidates').addEventListener('click', e => {
+/* 抽屉已选队列小头像条：点击快速移出队列 */
+$('ltDrawerQueueStrip').addEventListener('click', e => {
   if(!canEditLolQueue()) return;
-  const btn = e.target.closest('.lt-cand:not(.in-queue)');
+  const btn = e.target.closest('.lt-dq-item');
   if(!btn || btn.disabled) return;
   const id = Number(btn.dataset.id);
-  if(!id || lolToolsState.priority.includes(id)) return;
-  lolToolsState.priority.push(id);
-  renderLolPriorityList({ scrollPrioBottom: true, flashId: id });
+  const idx = lolToolsState.priority.indexOf(id);
+  if(idx < 0) return;
+  lolToolsState.priority.splice(idx, 1);
+  renderLolPriorityList();
   renderLolCandidates();
+  saveLolToolsConfig();
+});
+
+/* 双向点击：未入队点击加入队尾，已入队再次点击移出队列并即时重算排位号 */
+$('ltChampCandidates').addEventListener('click', e => {
+  if(!canEditLolQueue()) return;
+  const btn = e.target.closest('.lt-cand');
+  if(!btn) return;
+  const id = Number(btn.dataset.id);
+  if(!id) return;
+  const idx = lolToolsState.priority.indexOf(id);
+  if(idx >= 0){
+    lolToolsState.priority.splice(idx, 1);
+    renderLolPriorityList();
+    renderLolCandidates();
+  } else {
+    lolToolsState.priority.push(id);
+    renderLolPriorityList({ scrollPrioBottom: true, flashId: id });
+    renderLolCandidates();
+    const strip = $('ltDrawerQueueStrip');
+    if(strip && !strip.hidden) strip.scrollLeft = strip.scrollWidth;
+  }
   saveLolToolsConfig();
 });
 
@@ -5124,7 +5165,6 @@ document.addEventListener('keydown', e => {
   if(e.key === 'Escape' && $('page-lol-tools').classList.contains('show')){
     e.preventDefault();
     if(lolToolsState.drawerOpen) closeLolPicker();
-    else if(lolToolsState.confirmKind) closeLolConfirm();
     else closeLolTools();
   }
 });

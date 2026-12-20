@@ -1595,15 +1595,23 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     }
     await page.setViewportSize({ width: 480, height: 660 });
 
-    // 优先队列提效：清理已拥有(1) + 置顶 + 上下移焦点恢复 + 预算沙盘与防攒钱策略
-    assert.equal(await page.locator('#ltCleanOwned').isVisible(), true);
-    assert.match(await page.locator('#ltCleanOwned').textContent(), /清理已拥有 \(1\)/);
-    await page.locator('#ltCleanOwned').click();
-    assert.equal(await page.locator('#ltCleanOwned').isHidden(), true);
+    // 优先队列提效：移除「已拥有」展示标记与清理按钮（购买时后端自动跳过已拥有）+ 置顶 + 上下移焦点恢复 + 预算沙盘与防攒钱策略
+    assert.equal(await page.locator('#ltCleanOwned').count(), 0, '#ltCleanOwned must be removed');
+    assert.equal(await page.locator('#ltOnlyUnowned').count(), 0, '#ltOnlyUnowned must be removed');
+    // 队列含已拥有的安妮(id=1)：不显「已拥有」徽标、无 .is-owned 淡化类；未开防攒钱策略时无重复「差 X BE」灰胶囊
+    assert.equal(await page.locator('#ltPriorityList .lt-owned-tag').count(), 0);
+    assert.equal(await page.locator('#ltPriorityList .lt-prio-item.is-owned').count(), 0);
+    assert.equal(await page.locator('#ltPriorityList').evaluate(el => el.textContent.includes('已拥有')), false);
+    assert.equal(await page.locator('#ltPriorityList .lt-plan-tag.short').count(), 0, 'Shortfall pills must stay hidden when stopOnUnaffordable is off');
+    // 校验优先队列行含 26x26 小头像与 4 枚 12x12 内联矢量 SVG 微按钮，以及前 3 序号微强调
+    assert.equal(await page.locator('#ltPriorityList .lt-prio-item').first().locator('.lt-prio-ava').count(), 1);
+    assert.equal(await page.locator('#ltPriorityList .lt-prio-item').first().locator('.lt-prio-idx.top3').count(), 1);
+    assert.equal(await page.locator('#ltPriorityList .lt-prio-item').first().locator('.lt-mini-btns button svg').count(), 4);
+    // 移除安妮(1)保留 [157, 103] 验证排序、防攒钱策略阻断徽标与买英雄确认卡
+    await page.locator('#ltPriorityList .lt-prio-item[data-id="1"] button[data-act="del"]').click();
     assert.deepEqual(await page.evaluate(() => [...lolToolsState.priority]), [157, 103]);
-    // 亚索(4800)可买 + 阿狸(6300)买不起，开启“买不起优先即停”并将阿狸置顶 -> 预计可买降为 0 保护预算
-    const secondRow = page.locator('#ltPriorityList .lt-prio-item').nth(1);
-    await secondRow.locator('button[data-act="top"]').click();
+    // 亚索(4800)可买 + 阿狸(6300)买不起，开启“买不起优先即停”并将阿狸置顶 -> 预计可买降为 0 且首位阻断行显「差 X BE」
+    await page.locator('#ltPriorityList .lt-prio-item[data-id="103"] button[data-act="top"]').click();
     assert.deepEqual(await page.evaluate(() => [...lolToolsState.priority]), [103, 157]);
     // 下移阿狸并验证焦点保留在阿狸行按钮上
     await page.locator('#ltPriorityList .lt-prio-item').first().locator('button[data-act="down"]').click();
@@ -1612,63 +1620,65 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     await page.locator('#ltPriorityList .lt-prio-item[data-id="103"] button[data-act="top"]').click();
     await page.locator('#ltStopUnaffordable').click();
     assert.match(await page.locator('#ltBudgetSummary').textContent(), /停止扣费/);
+    assert.equal(await page.locator('#ltPriorityList .lt-prio-item[data-id="103"] .lt-plan-tag.short').count(), 1, 'Blocker row must show shortfall pill when stopOnUnaffordable is on');
+    assert.match(await page.locator('#ltPriorityList .lt-prio-item[data-id="103"] .lt-plan-tag.short').textContent(), /差 1,300 BE/);
+    assert.equal(await page.locator('#ltPriorityList .lt-prio-item[data-id="157"] .lt-plan-tag.short').count(), 0, 'Non-blocker rows must not repeat shortfall pill');
     await page.evaluate(() => flushLolToolsConfig());
     const lastCfgCall = await page.evaluate(() => window.backupFixture.calls.filter(c => c.command === 'lol_tools_save_config').at(-1).args);
     assert.equal(lastCfgCall.stopOnUnaffordablePriority, true);
     // 关回防攒钱策略以便验证买英雄确认卡
     await page.locator('#ltStopUnaffordable').click();
     assert.match(await page.locator('#ltBudgetSummary').textContent(), /预计可买 1 位/);
+    assert.equal(await page.locator('#ltPriorityList .lt-plan-tag.short').count(), 0);
 
-    // 内联确认卡：买英雄 / 转蓝 / 转橙（含默认跳过永恒星碑碎片实时重算）
-    await page.locator('#ltBuyBtn').click();
-    await page.locator('#ltConfirmCard').waitFor({ state: 'visible' });
-    assert.match(await page.locator('#ltConfirmBody').textContent(), /亚索/);
-    await page.keyboard.press('Escape');
-    assert.equal(await page.locator('#ltConfirmCard').isHidden(), true);
+    // 一键直达且无「刷新数据」按钮与二次确认弹窗：转蓝 / 转橙 / 买英雄单击立即启动
+    assert.equal(await page.locator('#lolToolsRefresh').count(), 0, '#lolToolsRefresh must be removed');
+    assert.equal(await page.locator('#ltConfirmCard').count(), 0, '#ltConfirmCard must be removed');
 
     await page.locator('#ltDisenchantBeBtn').click();
-    assert.match(await page.locator('#ltConfirmBody').textContent(), /英雄胶囊 2 个.*英雄碎片 4 个.*永久英雄 1 个/);
-    assert.match(await page.locator('#ltConfirmBody').textContent(), /1,890 BE/);
+    await page.waitForFunction(() => window.backupFixture.calls.some(c => c.command === 'lol_tools_disenchant_be'));
+    await page.locator('#ltDismissResultBtn').click();
+    assert.equal(await page.locator('#ltProgressBox').isHidden(), true);
 
     await page.locator('#ltDisenchantOeBtn').click();
-    assert.equal(await page.locator('#ltSkipStatstones').isChecked(), true);
-    assert.match(await page.locator('#ltConfirmBody').textContent(), /6 件.*1,850 OE/);
-    await page.locator('#ltSkipStatstones').uncheck();
-    assert.match(await page.locator('#ltConfirmBody').textContent(), /9 件.*2,450 OE/);
-    await page.locator('#ltSkipStatstones').check();
-    await page.locator('#ltConfirmProceed').click();
     await page.waitForFunction(() => window.backupFixture.calls.some(c => c.command === 'lol_tools_disenchant_oe'));
     assert.deepEqual(await page.evaluate(() => window.backupFixture.calls.filter(c => c.command === 'lol_tools_disenchant_oe').at(-1).args),
-      { skipStatstones: true });
+      { skipStatstones: false });
     // 关闭本次完成回执卡
     await page.locator('#ltDismissResultBtn').click();
     assert.equal(await page.locator('#ltProgressBox').isHidden(), true);
 
-    // 2 列选人抽屉：拼音/shortChampName 修复、动态价格档位（含多档位单行横滑不挤压）、角色定位、仅未拥有、Enter 快速入队、单向入队、isComposing 忽略 Esc
+    // 紧凑正方形头像选人抽屉：拼音/shortChampName 修复、无「已拥有」标记与筛选、动态价格档位单行横滑、角色定位、双向点击切换、排位角标不错位、120 英雄滚动防压扁、Enter 快速入队、isComposing 忽略 Esc
     assert.equal(await page.evaluate(() => ltCharPinyin('蝙')), 'bian');
     assert.equal(await page.evaluate(() => shortChampName({ name: 'Lee Sin' })), 'Lee Sin');
     assert.equal(await page.evaluate(() => shortChampName({ name: '疾风剑豪 亚索' })), '亚索');
-    // 校验优先队列行含 24x24 小头像与 4 枚 12x12 内联矢量 SVG 微按钮
-    assert.equal(await page.locator('#ltPriorityList .lt-prio-item').first().locator('.lt-prio-ava').count(), 1);
-    assert.equal(await page.locator('#ltPriorityList .lt-prio-item').first().locator('.lt-mini-btns button svg').count(), 4);
     await page.locator('#ltOpenPicker').click();
     await page.locator('#ltPickerDrawer').waitFor({ state: 'visible' });
     assert.equal(await page.locator('#ltChampCandidates').evaluate(n => n.scrollWidth <= n.clientWidth), true);
     const avatarGrid = await page.locator('#ltChampCandidates').evaluate(n => {
       const cols = getComputedStyle(n).gridTemplateColumns.trim().split(/\s+/).filter(Boolean).length;
       const first = n.querySelector('.lt-cand');
-      const rect = first ? first.getBoundingClientRect() : null;
+      const box = first ? first.querySelector('.lt-ava-box') : null;
+      const nameEl = first ? first.querySelector('.lt-ava-name') : null;
+      const boxRect = box ? box.getBoundingClientRect() : null;
+      const nameRect = nameEl ? nameEl.getBoundingClientRect() : null;
       return {
         cols,
-        isSquare: rect ? Math.abs(rect.width - rect.height) <= 2 : false,
+        boxSquare: boxRect ? (Math.abs(boxRect.width - boxRect.height) <= 1 && boxRect.height >= 52) : false,
+        nameBelowBox: (boxRect && nameRect) ? nameRect.top >= boxRect.bottom - 1 : false,
         hasImg: !!(first && first.querySelector('.lt-ava-img')),
         hasFallback: !!(first && first.querySelector('.lt-ava-fb')),
+        hasNameText: !!(nameEl && nameEl.textContent.trim().length > 0),
+        hasAnyOwnedWord: n.textContent.includes('已有'),
       };
     });
     assert.ok(avatarGrid.cols >= 5, `Expected compact square icon grid (>= 5 cols at 480px), got ${avatarGrid.cols}`);
-    assert.equal(avatarGrid.isSquare, true, 'Candidate avatar card must be square');
+    assert.equal(avatarGrid.boxSquare, true, 'Candidate .lt-ava-box must be a fixed square >= 52px');
+    assert.equal(avatarGrid.nameBelowBox, true, 'Candidate short name must sit cleanly below the square avatar');
     assert.equal(avatarGrid.hasImg, true, 'Candidate avatar card must render icon img');
     assert.equal(avatarGrid.hasFallback, true, 'Candidate avatar card must provide offline fallback');
+    assert.equal(avatarGrid.hasNameText, true, 'Candidate card must show short name below avatar');
+    assert.equal(avatarGrid.hasAnyOwnedWord, false, 'Candidate grid must not display owned labels');
     // 多价格档位时筛选条保持单行紧凑横滑（高 <= 26px）且不撑破抽屉
     const filterRowMetrics = await page.evaluate(() => {
       const drawer = document.querySelector('#ltPickerDrawer');
@@ -1677,25 +1687,115 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     });
     assert.equal(filterRowMetrics.drawerNoOverflow, true);
     assert.ok(filterRowMetrics.rowHeight <= 26, 'Price filter row must stay single-line without compressing candidate list');
-    // 动态价格芯片必须包含样本里的特殊价格 7800
+    // 动态价格芯片必须包含样本里的特殊价格 7800，且默认显示全部英雄（含安妮 id=1，价格 450）
     assert.equal(await page.locator('#ltPriceChips button[data-price="7800"]').count(), 1);
-    // 默认仅未拥有：安妮(owned)不显示
-    assert.equal(await page.locator('#ltChampCandidates .lt-cand[data-id="1"]').count(), 0);
-    await page.locator('#ltOnlyUnowned').click();
     assert.equal(await page.locator('#ltChampCandidates .lt-cand[data-id="1"]').count(), 1);
-    await page.locator('#ltOnlyUnowned').click();
+    assert.equal(await page.locator('#ltChampCandidates .lt-cand[data-id="1"] .lt-ava-price').textContent(), '450');
+    // 校验已选排位角标严格包含在各自 .lt-ava-box 内且数字与队列顺序一致，且横向已选条 #ltDrawerQueueStrip 可见
+    assert.equal(await page.locator('#ltDrawerQueueStrip').isVisible(), true);
+    assert.deepEqual(
+      await page.locator('#ltDrawerQueueStrip .lt-dq-item').evaluateAll(els => els.map(el => Number(el.dataset.id))),
+      [103, 157]
+    );
+    const ordCheck = await page.evaluate(() => {
+      const items = [...document.querySelectorAll('#ltChampCandidates .lt-cand.in-queue')];
+      return items.map(el => {
+        const box = el.querySelector('.lt-ava-box').getBoundingClientRect();
+        const ord = el.querySelector('.lt-ava-ord').getBoundingClientRect();
+        return {
+          id: Number(el.dataset.id),
+          text: el.querySelector('.ord-num').textContent.trim(),
+          inside: ord.left >= box.left - 0.5 && ord.right <= box.right + 0.5 && ord.top >= box.top - 0.5 && ord.bottom <= box.bottom + 0.5,
+        };
+      });
+    });
+    assert.equal(ordCheck.length, 2);
+    assert.equal(ordCheck.find(x => x.id === 103).text, '1');
+    assert.equal(ordCheck.find(x => x.id === 157).text, '2');
+    assert.ok(ordCheck.every(x => x.inside), 'Selected order badge must stay strictly inside its .lt-ava-box');
     // 角色定位筛选：射手只剩斯莫德(901)
     await page.locator('#ltRoleChips button[data-role="marksman"]').click();
     assert.equal(await page.locator('#ltChampCandidates .lt-cand').count(), 1);
     await page.locator('#ltRoleChips button[data-role="all"]').click();
-    // 动态价格筛选：3150 只剩永恩(777)，搜索框按 Enter 快速入队
+    // 动态价格筛选：3150 只剩永恩(777)，搜索框按 Enter 快速入队 -> 排位第 3
     await page.locator('#ltPriceChips button[data-price="3150"]').click();
     await page.locator('#ltChampSearch').focus();
     await page.keyboard.press('Enter');
-    assert.equal(await page.evaluate(() => lolToolsState.priority.includes(777)), true);
-    // 单向入队：已入队卡片禁用，二次点击不移除
-    assert.equal(await page.locator('#ltChampCandidates .lt-cand[data-id="777"]').isDisabled(), true);
+    assert.deepEqual(await page.evaluate(() => [...lolToolsState.priority]), [103, 157, 777]);
+    assert.equal(await page.locator('#ltChampCandidates .lt-cand[data-id="777"] .ord-num').textContent(), '3');
+    // 双向点击：再次点击已选卡片 777 直接移出队列；点击横向已选条中的 157 移出并重算
+    await page.locator('#ltChampCandidates .lt-cand[data-id="777"]').click();
+    assert.deepEqual(await page.evaluate(() => [...lolToolsState.priority]), [103, 157]);
     await page.locator('#ltPriceChips button[data-price="all"]').click();
+    await page.locator('#ltDrawerQueueStrip .lt-dq-item[data-id="157"]').click();
+    assert.deepEqual(await page.evaluate(() => [...lolToolsState.priority]), [103]);
+    assert.equal(await page.locator('#ltChampCandidates .lt-cand[data-id="103"] .ord-num').textContent(), '1');
+    // 补回 157 便于后续流程；并注入 120 位英雄在双视口下强制滚动验证零压扁、零重叠、角标不错位
+    await page.locator('#ltChampCandidates .lt-cand[data-id="157"]').click();
+    assert.deepEqual(await page.evaluate(() => [...lolToolsState.priority]), [103, 157]);
+    for (const vp of [{ width: 480, height: 660 }, { width: 540, height: 680 }]) {
+      await page.setViewportSize(vp);
+      const scrollMetrics = await page.evaluate(() => {
+        const origChamps = lolToolsState.champions;
+        const origPrio = [...lolToolsState.priority];
+        const extras = Array.from({ length: 112 }, (_, i) => ({
+          id: 2000 + i, name: `测试英雄${i} 英雄${i}`, tags: ['Fighter'], be_price: [450, 1350, 3150, 4800][i % 4], original_price: 3150, owned: false
+        }));
+        lolToolsState.champions = enrichChampions([...origChamps, ...extras]);
+        lolToolsState.priority = [103, 157, 2000, 2005, 2012, 2025, 2040, 2060, 2080, 2100, 2110];
+        renderLolCandidates({ resetCandScroll: true });
+        const grid = document.querySelector('#ltChampCandidates');
+        const checkState = () => {
+          const cards = [...grid.querySelectorAll('.lt-cand')];
+          const boxes = cards.map(c => c.querySelector('.lt-ava-box').getBoundingClientRect());
+          const rows = new Map();
+          for (const c of cards) {
+            const r = c.getBoundingClientRect();
+            const key = Math.round(r.top / 4) * 4;
+            if (!rows.has(key)) rows.set(key, []);
+            rows.get(key).push({ card: c, rect: r, box: c.querySelector('.lt-ava-box').getBoundingClientRect() });
+          }
+          const sortedRowKeys = [...rows.keys()].sort((a, b) => a - b);
+          let minBoxH = Infinity;
+          for (const b of boxes) minBoxH = Math.min(minBoxH, b.height);
+          let noRowOverlap = true;
+          for (let i = 1; i < sortedRowKeys.length; i++) {
+            const prevBottom = Math.max(...rows.get(sortedRowKeys[i - 1]).map(x => x.rect.bottom));
+            const curTop = Math.min(...rows.get(sortedRowKeys[i]).map(x => x.rect.top));
+            if (curTop < prevBottom - 0.5) noRowOverlap = false;
+          }
+          let allBadgesInside = true;
+          for (const c of cards) {
+            const b = c.querySelector('.lt-ava-box').getBoundingClientRect();
+            const badge = c.querySelector('.lt-ava-ord, .lt-ava-price');
+            if (badge) {
+              const br = badge.getBoundingClientRect();
+              if (br.left < b.left - 0.5 || br.right > b.right + 0.5 || br.top < b.top - 0.5 || br.bottom > b.bottom + 0.5) {
+                allBadgesInside = false;
+              }
+            }
+          }
+          return { minBoxH, noRowOverlap, allBadgesInside, scrollable: grid.scrollHeight > grid.clientHeight + 20 };
+        };
+        const top = checkState();
+        grid.scrollTop = Math.floor((grid.scrollHeight - grid.clientHeight) / 2);
+        const mid = checkState();
+        grid.scrollTop = grid.scrollHeight;
+        const bot = checkState();
+        lolToolsState.champions = origChamps;
+        lolToolsState.priority = origPrio;
+        renderLolCandidates({ resetCandScroll: true });
+        return { top, mid, bot };
+      });
+      for (const pos of ['top', 'mid', 'bot']) {
+        const m = scrollMetrics[pos];
+        assert.equal(m.scrollable, true, `120-champ grid must scroll at ${vp.width}x${vp.height}`);
+        assert.ok(m.minBoxH >= 52, `Avatar box squashed to ${m.minBoxH}px at ${vp.width}x${vp.height} (${pos})`);
+        assert.equal(m.noRowOverlap, true, `Rows overlapped at ${vp.width}x${vp.height} (${pos})`);
+        assert.equal(m.allBadgesInside, true, `Badge escaped .lt-ava-box at ${vp.width}x${vp.height} (${pos})`);
+      }
+    }
+    await page.setViewportSize({ width: 480, height: 660 });
     // 输入法合成态 isComposing: true 按 Escape 绝不关闭抽屉
     await page.evaluate(() => {
       const ev = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
@@ -1726,13 +1826,12 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     assert.equal(await page.evaluate(() => lolToolsState.priority.length), countBeforeClear);
     await page.locator('#ltClearPriority').click();
     assert.equal(await page.evaluate(() => lolToolsState.priority.length), 0);
-    // 恢复优先队列并测试执行中双行战报、主页运行中指示、停止钮防回弹、双 toast 去重、结果回执卡、异常清理
+    // 恢复优先队列并测试单击立即执行、运行中余额实时跳动、主页运行中指示、停止钮防回弹、双 toast 去重、结果回执卡、异常清理与前台唤醒同步
     await page.evaluate(() => { lolToolsState.priority = [157, 103]; renderLolPriorityList(); });
     await page.evaluate(() => { window.backupFixture.holdLolTask = true; window.backupFixture.lolTaskFailed = true; });
     await page.locator('#ltBuyBtn').click();
-    await page.locator('#ltConfirmProceed').click();
     await page.waitForFunction(() => typeof window.backupFixture.releaseLolTask === 'function');
-    // 推送限流退避实时战报
+    // 推送限流退避实时战报，并验证顶栏蓝精萃实时跳动到 200
     await page.evaluate(() => {
       const f = window.backupFixture;
       f.emit('lol-tools-progress', {
@@ -1744,6 +1843,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     });
     assert.equal(await page.locator('#ltProgressPhase').textContent(), '限流退避');
     assert.match(await page.locator('#ltProgressCur').textContent(), /阿狸.*2s/);
+    assert.equal(await page.locator('#ltBeVal').textContent(), '200', 'Topbar blue essence must update live during task progress');
     // 运行中策略与队列锁定
     assert.equal(await page.locator('#ltOpenPicker').isDisabled(), true);
     assert.equal(await page.locator('#ltFillCheapest').getAttribute('aria-disabled'), 'true');
@@ -1767,7 +1867,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     });
     assert.equal(await page.locator('#ltStopBtn').isDisabled(), true, 'Stopping button must stay locked across subsequent progress events');
     assert.equal(await page.locator('#ltStopBtn').textContent(), '正在停止…');
-    // 结束任务：校验按 run_id 去重只弹 1 次 toast、1 次刷新，且结果回执卡含可展开失败明细与手动关闭
+    // 结束任务：校验按 run_id 去重只弹 1 次 toast、1 次立即刷新，且结果回执卡含可展开失败明细与手动关闭
     const dedupCheck = await page.evaluate(async () => {
       const f = window.backupFixture;
       const snapBefore = f.calls.filter(c => c.command === 'lol_tools_snapshot').length;
@@ -1782,22 +1882,30 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
       const snapAfter = f.calls.filter(c => c.command === 'lol_tools_snapshot').length;
       return { finishToasts, snapDelta: snapAfter - snapBefore };
     });
-    assert.deepEqual(dedupCheck, { finishToasts: 1, snapDelta: 1 }, 'Finished event + IPC return with same run_id must deduplicate toast & refresh');
+    assert.deepEqual(dedupCheck, { finishToasts: 1, snapDelta: 1 }, 'Finished event + IPC return with same run_id must deduplicate toast & immediate refresh');
     assert.equal(await page.locator('#ltProgressFailures').isVisible(), true);
     assert.match(await page.locator('#ltFailureList').textContent(), /阿狸：商店暂时繁忙/);
     await page.locator('#ltDismissResultBtn').click();
     assert.equal(await page.locator('#ltProgressBox').isHidden(), true);
-    // 任务异常：不再卡死 10% 进度条，转为可关闭错误回执卡
+    // 任务异常：单击直接启动，不再卡死 10% 进度条，转为可关闭错误回执卡
     await page.evaluate(() => { window.backupFixture.lolTaskFailed = false; window.backupFixture.failLolTask = true; });
     await page.locator('#ltBuyBtn').click();
-    await page.locator('#ltConfirmProceed').click();
     await page.waitForFunction(() => document.querySelector('#ltProgressBox').dataset.status === 'error');
     assert.equal(await page.locator('#ltStopBtn').isHidden(), true);
     assert.equal(await page.locator('#ltDismissResultBtn').isVisible(), true);
     assert.equal(await page.locator('#ltProgressFill').evaluate(n => n.style.width), '0%');
     await page.locator('#ltDismissResultBtn').click();
     await page.evaluate(() => { window.backupFixture.failLolTask = false; });
-    console.log('PASS LOL tools full flow: dual-viewport layout, 3-state conn, budget sandbox, statstone guard, avatar-grid dynamic picker, dedup, stop lock, receipt card & error cleanup');
+    // 窗口重新聚焦自动触发静默同步
+    const focusSnap = await page.evaluate(async () => {
+      const f = window.backupFixture;
+      const before = f.calls.filter(c => c.command === 'lol_tools_snapshot').length;
+      window.dispatchEvent(new Event('focus'));
+      await new Promise(r => setTimeout(r, 80));
+      return f.calls.filter(c => c.command === 'lol_tools_snapshot').length - before;
+    });
+    assert.ok(focusSnap >= 1, 'Window focus while on lol-tools must trigger silent snapshot refresh');
+    console.log('PASS LOL tools full flow: instant actions, live essence sync, no confirm/refresh chrome, avatar-grid dynamic picker, dedup, stop lock, receipt card & error cleanup');
 
     // 3b. 持久化专项：启动未加载锁定不覆写空队列 + 本地配置秒恢复顺序 + 飞行期刷新等待 + 关闭窗口前强制 flush
     const persistPage = await browser.newPage({ viewport: { width: 480, height: 660 } });

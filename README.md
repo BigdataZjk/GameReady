@@ -2,7 +2,7 @@
 
 Windows 便携单文件游戏工具，采用 Obsidian Precision 界面，支持静默启动、LOL 配置守护与自动化、Steam/LOL 账号管理及 SFTP 备份。
 
-当前版本：**v0.1.30** · [下载 EXE](https://github.com/BigdataZjk/GameReady/releases/latest/download/gameready.exe) · [更新记录](https://github.com/BigdataZjk/GameReady/releases)
+当前版本：**v0.1.31** · [下载 EXE](https://github.com/BigdataZjk/GameReady/releases/latest/download/gameready.exe) · [更新记录](https://github.com/BigdataZjk/GameReady/releases)
 
 ## 功能
 
