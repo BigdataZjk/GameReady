@@ -327,6 +327,7 @@ fn show_main(app: &tauri::AppHandle) {
 }
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static EXITING: AtomicBool = AtomicBool::new(false);
 
 /// 统一优雅退出清理（幂等）：取消 LOL 自动化任务，停止并限时 join LOL 配置守护以落盘日志。
 fn graceful_shutdown() {
@@ -370,6 +371,7 @@ fn graceful_shutdown() {
 }
 
 fn graceful_exit(app: &tauri::AppHandle) {
+    EXITING.store(true, Ordering::SeqCst);
     graceful_shutdown();
     app.exit(0);
 }
@@ -481,6 +483,14 @@ fn main() {
             lol_accounts::start(app.handle().clone());
             update::start(app.handle().clone());
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if !EXITING.load(Ordering::SeqCst) && load_settings().close_behavior == "tray" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .build(tauri::generate_context!())
         .expect("GameReady 初始化失败");
@@ -702,9 +712,32 @@ fn settings_path() -> PathBuf {
     data_dir().join("settings.json")
 }
 
-/// 缺失时创建默认设置；损坏的原文件保留，避免丢失用户配置。
-pub fn load_settings() -> Settings {
-    if let Ok(text) = std::fs::read_to_string(settings_path()) {
+pub(crate) fn read_text_with_retry(path: &Path) -> std::io::Result<String> {
+    const RETRY_DELAYS_MS: [u64; 4] = [20, 40, 60, 100];
+    let mut attempt = 0usize;
+    loop {
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                return Ok(text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text));
+            }
+            Err(err) => {
+                let is_transient = matches!(
+                    err.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+                ) || matches!(err.raw_os_error(), Some(5 | 32));
+                if is_transient && attempt < RETRY_DELAYS_MS.len() {
+                    std::thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                    attempt += 1;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+fn load_settings_unlocked() -> Settings {
+    if let Ok(text) = read_text_with_retry(&settings_path()) {
         if let Ok(s) = serde_json::from_str::<Settings>(&text) {
             return s;
         }
@@ -720,18 +753,29 @@ pub fn load_settings() -> Settings {
     s
 }
 
+/// 缺失时创建默认设置；损坏的原文件保留，避免丢失用户配置。
+pub fn load_settings() -> Settings {
+    let _settings = lock_unpoison(&SETTINGS_OP, "SETTINGS_OP");
+    load_settings_unlocked()
+}
+
 /// 原子写：先写 .tmp 再 rename（Windows 下 std rename 走 MoveFileEx 可覆盖已存在文件）
 pub fn save_settings(s: &Settings) -> Result<(), String> {
     atomic_json(&settings_path(), s)
 }
 static SETTINGS_OP: Mutex<()> = Mutex::new(());
 
-fn checked_settings() -> Result<Settings, String> {
-    match fs::read_to_string(settings_path()) {
+fn checked_settings_unlocked() -> Result<Settings, String> {
+    match read_text_with_retry(&settings_path()) {
         Ok(text) => serde_json::from_str(&text).map_err(|_| "Data\\settings.json 格式损坏，原文件已保留，请修复后再保存设置".into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(load_settings()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(load_settings_unlocked()),
         Err(e) => Err(format!("读取设置失败：{e}")),
     }
+}
+
+fn checked_settings() -> Result<Settings, String> {
+    let _settings = lock_unpoison(&SETTINGS_OP, "SETTINGS_OP");
+    checked_settings_unlocked()
 }
 
 /// Write beside the destination, then replace it only after the complete write succeeds.
@@ -867,10 +911,25 @@ fn append_and_truncate_at(
     }
 
     if let Ok(line) = serde_json::to_string(entry) {
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-            if writeln!(f, "{line}").is_ok() {
+        if let Ok(mut f) = OpenOptions::new().create(true).read(true).append(true).open(path) {
+            use std::io::{Seek, SeekFrom};
+            let need_sep = match f.metadata().map(|m| m.len()) {
+                Ok(len) if len > 0 => {
+                    let mut last = [0u8; 1];
+                    f.seek(SeekFrom::End(-1)).is_ok()
+                        && f.read_exact(&mut last).is_ok()
+                        && last[0] != b'\n'
+                }
+                _ => false,
+            };
+            let written = if need_sep {
+                writeln!(f, "\n{line}")
+            } else {
+                writeln!(f, "{line}")
+            };
+            if written.is_ok() {
                 metrics.lines = metrics.lines.saturating_add(1);
-                metrics.bytes = metrics.bytes.saturating_add(line.len() as u64 + 1);
+                metrics.bytes = metrics.bytes.saturating_add(line.len() as u64 + 1 + u64::from(need_sep));
             }
         }
     }
@@ -1226,6 +1285,16 @@ pub fn write_all(root: &Path, scope: PackScope, sid3: Option<&str>) -> Vec<Cover
             out.push(r);
             continue;
         }
+        // 若 LOL 目标文件被设为只读属性，先清除只读位再原子替换，避免 AccessDenied 导致守护自停
+        if scope == PackScope::Lol {
+            if let Ok(meta) = fs::metadata(&target) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&target, perms);
+                }
+            }
+        }
         // 原子写：先写 .tmp 再 rename 覆盖（守护每 200ms 一轮，避免游戏恰好读到半截文件）
         match atomic_write(&target, &bytes, false) {
             Err(e) => {
@@ -1322,10 +1391,10 @@ unsafe fn set_create_time(path: &Path, unix_secs: i64) -> Result<(), String> {
         .chain(std::iter::once(0))
         .collect();
 
-    // dwDesiredAccess = 0x40000000（GENERIC_WRITE，已含 SetFileTime 所需的 FILE_WRITE_ATTRIBUTES）
+    // dwDesiredAccess = 0x0100（FILE_WRITE_ATTRIBUTES，最小权限避免与游戏只读句柄冲突）
     let handle = CreateFileW(
         PCWSTR::from_raw(wide.as_ptr()),
-        0x4000_0000,
+        0x0100,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         None,
         OPEN_EXISTING,
@@ -3882,7 +3951,7 @@ pub async fn set_paths(lol_root: String, steam_root: String) -> Result<AppStatus
                 "两个路径下均未找到 LeagueClient.exe / steam.exe（LOL：{lol}，Steam：{steam}），请重新选择"
             ));
         }
-        let mut s = checked_settings()?;
+        let mut s = checked_settings_unlocked()?;
         // 只保存各自校验有效的项：无效路径不落盘（避免重启后路径条指向无效目录、
         // 覆盖/守护在错误根目录下 create_dir_all 长出垃圾文件树）
         let lol_changed = !lol.is_empty() && valid.lol && s.lol_root.as_deref() != Some(lol.as_str());
@@ -3920,7 +3989,7 @@ pub async fn get_settings() -> Result<Settings, String> {
 pub async fn set_settings(mut settings: Settings, app: tauri::AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _settings = lock_unpoison(&SETTINGS_OP, "SETTINGS_OP");
-        let cur = checked_settings()?;
+        let cur = checked_settings_unlocked()?;
         if !matches!(settings.close_behavior.as_str(), "tray" | "exit") {
             return Err("关闭行为必须为 tray 或 exit".into());
         }
@@ -4031,7 +4100,7 @@ pub async fn start(app: tauri::AppHandle) -> Result<(), String> {
             return Ok(()); // 幂等：已在跑直接成功
         }
 
-        let settings = load_settings();
+        let settings = checked_settings()?;
         // 路径有效性前置校验：防止守护在无效根目录下 create_dir_all 长出垃圾文件树
         if let Some(lr) = settings.lol_root.as_deref() {
             if !lr.trim().is_empty() && !validate_roots(lr, "").lol {
@@ -4090,10 +4159,16 @@ pub async fn stop(app: tauri::AppHandle) -> Result<GuardSummary, String> {
             }
         }; // 锁在此释放：线程自停时要拿同一把锁清理，join 前绝不能持锁（防死锁）
 
-        if handle.done_rx.recv_timeout(Duration::from_secs(3)).is_ok() {
+        let exited = handle.done_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+        if exited {
             let _ = handle.thread.join();
         } else {
-            let _ = handle.thread.join();
+            log(
+                "lol",
+                "LOL 守护停止超时",
+                "后台线程在 3 秒内未退出，已脱离线程避免界面阻塞。",
+                false,
+            );
         }
 
         let summary = GuardSummary {
@@ -4155,34 +4230,59 @@ pub struct ClipboardText {
 }
 
 #[tauri::command]
-pub fn clipboard_read(sequence: Option<u32>) -> Result<Option<ClipboardText>, String> {
-    use windows::Win32::Foundation::HGLOBAL;
-    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard};
-    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-    struct ClipboardGuard;
-    impl Drop for ClipboardGuard { fn drop(&mut self) { unsafe { let _ = CloseClipboard(); } } }
-    // Windows 标准 Unicode 文本格式；只读并限制长度，不改变剪贴板或写入日志。
-    const UNICODE_TEXT: u32 = 13;
-    unsafe {
-        if sequence == Some(GetClipboardSequenceNumber()) { return Ok(None); }
-        OpenClipboard(None).map_err(|_| "剪贴板暂时不可读".to_string())?;
-        let _guard = ClipboardGuard;
-        let sequence = GetClipboardSequenceNumber();
-        let mut snapshot = ClipboardText { sequence, text: None };
-        if IsClipboardFormatAvailable(UNICODE_TEXT).is_err() { return Ok(Some(snapshot)); }
-        let memory = HGLOBAL(GetClipboardData(UNICODE_TEXT).map_err(|_| "读取剪贴板失败")?.0);
-        let size = GlobalSize(memory) / 2;
-        if size == 0 || size > 8192 { return Ok(Some(snapshot)); }
-        let pointer = GlobalLock(memory).cast::<u16>();
-        if pointer.is_null() { return Err("读取剪贴板失败".into()); }
-        let units = std::slice::from_raw_parts(pointer, size);
-        let end = units.iter().position(|c| *c == 0).unwrap_or(size);
-        snapshot.text = String::from_utf16(&units[..end]).ok();
-        let _ = GlobalUnlock(memory);
-        // 延迟渲染文本可能改变序号，缓存最终序号，避免遗漏后续变化。
-        snapshot.sequence = GetClipboardSequenceNumber();
-        Ok(Some(snapshot))
-    }
+pub async fn clipboard_read(sequence: Option<u32>) -> Result<Option<ClipboardText>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, GetClipboardData, GetClipboardSequenceNumber,
+            IsClipboardFormatAvailable, OpenClipboard,
+        };
+        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+        struct ClipboardGuard;
+        impl Drop for ClipboardGuard {
+            fn drop(&mut self) {
+                unsafe { let _ = CloseClipboard(); }
+            }
+        }
+        struct UnlockGuard(HGLOBAL);
+        impl Drop for UnlockGuard {
+            fn drop(&mut self) {
+                unsafe { let _ = GlobalUnlock(self.0); }
+            }
+        }
+        // Windows 标准 Unicode 文本格式；只读并限制长度，不改变剪贴板或写入日志。
+        const UNICODE_TEXT: u32 = 13;
+        unsafe {
+            if sequence == Some(GetClipboardSequenceNumber()) {
+                return Ok(None);
+            }
+            OpenClipboard(None).map_err(|_| "剪贴板暂时不可读".to_string())?;
+            let _guard = ClipboardGuard;
+            let sequence = GetClipboardSequenceNumber();
+            let mut snapshot = ClipboardText { sequence, text: None };
+            if IsClipboardFormatAvailable(UNICODE_TEXT).is_err() {
+                return Ok(Some(snapshot));
+            }
+            let memory = HGLOBAL(GetClipboardData(UNICODE_TEXT).map_err(|_| "读取剪贴板失败")?.0);
+            let size = GlobalSize(memory) / 2;
+            if size == 0 || size > 8192 {
+                return Ok(Some(snapshot));
+            }
+            let pointer = GlobalLock(memory).cast::<u16>();
+            if pointer.is_null() {
+                return Err("读取剪贴板失败".into());
+            }
+            let _unlock = UnlockGuard(memory);
+            let units = std::slice::from_raw_parts(pointer, size);
+            let end = units.iter().position(|c| *c == 0).unwrap_or(size);
+            snapshot.text = String::from_utf16(&units[..end]).ok();
+            // 延迟渲染文本可能改变序号，缓存最终序号，避免遗漏后续变化。
+            snapshot.sequence = GetClipboardSequenceNumber();
+            Ok(Some(snapshot))
+        }
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 /// 登录准备在后台线程执行；验证码和服务器等待由可取消的确认线程处理。

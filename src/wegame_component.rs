@@ -55,6 +55,7 @@ pub enum State { Missing, Ready, RestartRequired }
 pub struct Snapshot { state: State, license: &'static str }
 
 fn state() -> Result<State> {
+    let _guard = lock_operation()?;
     confirmed_installer_state()?;
     if NEEDS_RESTART.load(Ordering::Acquire) { return Ok(State::RestartRequired); }
     if crate::native_arch() != "x64" { return Err("内置 FakerInput 组件仅支持 Windows x64".into()); }

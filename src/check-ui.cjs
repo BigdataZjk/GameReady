@@ -174,6 +174,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
           if(command === 'get_settings') return clone(window.backupFixture.settings);
           if(command === 'set_settings') {
             const f = window.backupFixture;
+            if(f.holdSettings) await new Promise(resolve => f.releaseSettings = resolve);
             if(f.failSettings) throw new Error('fixture settings write error');
             f.settings = clone(args.settings);
             return null;
@@ -227,7 +228,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
             }
             return null;
           }
-          if(command === 'lol_tools_stop') return null;
+          if(command === 'lol_tools_stop') {
+            if(window.backupFixture.failLolStop) throw new Error('stop rpc failed');
+            return null;
+          }
           if(command === 'lol_tools_buy_champions' || command === 'lol_tools_disenchant_be' || command === 'lol_tools_disenchant_oe') {
             const f = window.backupFixture;
             const runId = ++f.lolToolsRunSeq;
@@ -2160,6 +2164,189 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     });
     assert.equal(aboutHeroVisible, true, 'About page hero must never clip above the top edge');
     console.log('PASS about page hero never clips above top edge on overflow');
+
+    // 10. v0.1.32 综合回归断言：侧栏拖拽、识别色系、便携号去重、IME 屏蔽、覆盖徽标回落、设置并发回滚保护、日志键盘复制/折叠、LOL 全拼/断连/迟到事件/停止恢复
+    await page.locator('#nav-steam').click();
+    await page.waitForFunction(() => document.querySelector('#page-steam').classList.contains('show'));
+    // 10.1 Steam 识别按钮使用 .steam-soft（不串 .primary）
+    await page.evaluate(() => {
+      steamOperation = null;
+      window.backupFixture.operation = null;
+      clipboardCredentials = { account: 'fixture_u', password: 'fixture_p' };
+      updateRecognitionButton();
+    });
+    assert.equal(await page.locator('#recognizeLogin').evaluate(n => n.classList.contains('steam-soft') && !n.classList.contains('primary')), true, 'Steam recognize button must use .steam-soft');
+    await page.evaluate(() => { clipboardCredentials = null; updateRecognitionButton(); });
+    // 10.2 LOL 识别按钮使用 .lol-soft（不串 .primary）
+    await page.locator('#nav-lol').click();
+    await page.waitForFunction(() => document.querySelector('#page-lol').classList.contains('show'));
+    await page.evaluate(() => {
+      lolClipboardCredentials = { account: '123456', password: 'fixture_p' };
+      updateLolRecognitionButton();
+    });
+    assert.equal(await page.locator('#recognizeLolAccount').evaluate(n => n.classList.contains('lol-soft') && !n.classList.contains('primary')), true, 'LOL recognize button must use .lol-soft');
+    await page.evaluate(() => { lolClipboardCredentials = null; updateLolRecognitionButton(); });
+
+    // 10.3 Steam 无昵称便携号不重复渲染括号 .an，且 IME Enter 不触发登录提交
+    await page.locator('#nav-steam').click();
+    await page.waitForFunction(() => document.querySelector('#page-steam').classList.contains('show'));
+    await page.evaluate(() => {
+      state.accounts = [
+        { account_name: 'plain_acc', persona_name: '', steam_id64: '76561198000000101', timestamp: 1700000000 },
+        { account_name: 'same_acc', persona_name: 'same_acc', steam_id64: '76561198000000102', timestamp: 1700000001 },
+        { account_name: 'nick_acc', persona_name: 'Display', steam_id64: '76561198000000103', timestamp: 1700000002 }
+      ];
+      renderAccountsPage();
+    });
+    assert.equal(await page.locator('#acctCards .acct[data-account="plain_acc"] .an').count(), 0, 'Empty persona_name must not render duplicate (.an)');
+    assert.equal(await page.locator('#acctCards .acct[data-account="same_acc"] .an').count(), 0, 'Same persona_name must not render duplicate (.an)');
+    assert.equal(await page.locator('#acctCards .acct[data-account="nick_acc"] .an').count(), 1, 'Distinct persona_name must keep (.an)');
+    const loginCallsBeforeIme = await page.evaluate(() => window.backupFixture.calls.filter(c => c.command === 'login_new').length);
+    await page.locator('#fUser').fill('ime_user');
+    await page.locator('#fPass').fill('ime_pass');
+    await page.evaluate(() => {
+      document.querySelector('#fPass').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }));
+    });
+    assert.equal(await page.evaluate(() => window.backupFixture.calls.filter(c => c.command === 'login_new').length), loginCallsBeforeIme, 'IME composing Enter must not submit Steam login');
+    await page.locator('#fUser').fill('');
+    await page.locator('#fPass').fill('');
+
+    // 10.4 覆盖完成后 3s 徽标自动回落「就绪中」
+    await page.evaluate(async () => {
+      const f = window.backupFixture;
+      f.status = { ...f.status, steam_running: true, current_steam_id64: '76561198000000001' };
+      await refreshStatus();
+      coverBadgeTimer = null;
+    });
+    await page.locator('#coverBtn').click();
+    await page.waitForFunction(() => typeof window.backupFixture.releaseCover === 'function');
+    await page.evaluate(() => window.backupFixture.releaseCover());
+    await page.waitForFunction(() => document.querySelector('#coverBadge').textContent === '完成');
+    assert.equal(await page.evaluate(() => coverBadgeTimer !== null), true, 'Cover success must schedule 3s badge reset timer');
+    await page.waitForFunction(() => document.querySelector('#coverBadge').textContent === '就绪中', { timeout: 5000 });
+
+    // 10.5 设置页并发改动时，旧 set_settings 失败不得回滚覆盖新值
+    await page.locator('#nav-settings').click();
+    await page.waitForFunction(() => document.querySelector('#page-settings').classList.contains('show'));
+    await page.evaluate(async () => {
+      const f = window.backupFixture;
+      state.settings.autostart = false;
+      lastSavedSettings = structuredClone(state.settings);
+      applySettings(state.settings, false);
+      f.holdSettings = true;
+      f.failSettings = true;
+      // 触发第一次保存并悬停在 await
+      state.settings.autostart = true;
+      $('tgAutostart').classList.add('on');
+      const p = flushSettings();
+      // 并发修改第二项设置（挂起新防抖定时器）
+      state.settings.start_minimized = !state.settings.start_minimized;
+      $('tgStartMinimized').classList.toggle('on', state.settings.start_minimized);
+      queueSaveSettings();
+      await new Promise(r => setTimeout(r, 20));
+      f.holdSettings = false;
+      if (f.releaseSettings) f.releaseSettings();
+      await p;
+      f.failSettings = false;
+    });
+    assert.equal(await page.locator('#tgAutostart').evaluate(n => n.classList.contains('on')), true, 'Stale set_settings failure must not roll back newer concurrent draft');
+    await page.evaluate(async () => {
+      if (settingsTimer) { clearTimeout(settingsTimer); settingsTimer = null; }
+      state.settings.autostart = false;
+      state.settings.start_minimized = false;
+      await flushSettings();
+      applySettings(state.settings, false);
+    });
+
+    // 10.6 日志页长详情折叠/展开不误触发复制，且键盘 Enter 可复制
+    await page.evaluate(() => {
+      const f = window.backupFixture;
+      f.copied = '';
+      f.logs = [
+        { kind: 'lol', ts_ms: Date.now(), title: '超长日志测试', detail: 'A'.repeat(200), ok: false }
+      ];
+      state.logsDirty = true;
+    });
+    await page.locator('#nav-logs').click();
+    await page.waitForFunction(() => document.querySelectorAll('#list .entry').length === 1);
+    assert.equal(await page.locator('#list .entry .e-desc-text.clamped').count(), 1, 'Long log detail must start clamped');
+    assert.equal(await page.locator('#list .entry .e-expand-btn').textContent(), '展开');
+    await page.locator('#list .entry .e-expand-btn').click();
+    assert.equal(await page.locator('#list .entry .e-desc-text.clamped').count(), 0, 'Clicking expand must unclamp text');
+    assert.equal(await page.locator('#list .entry .e-expand-btn').textContent(), '收起');
+    assert.equal(await page.evaluate(() => window.backupFixture.copied), '', 'Clicking expand button must not copy');
+    await page.locator('#list .entry .e-desc').focus();
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.backupFixture.copied.includes('A'.repeat(50)));
+    await page.evaluate(() => { window.backupFixture.logs = []; state.logsDirty = true; });
+
+    // 10.7 侧栏长按拖拽后不吞下一次点击（eatClick 异步复位）
+    await page.evaluate(() => {
+      const steamNav = document.querySelector('#nav-steam');
+      const r = steamNav.getBoundingClientRect();
+      steamNav.dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: r.left + 10, clientY: r.top + 10, bubbles: true }));
+    });
+    await page.waitForTimeout(440);
+    await page.evaluate(() => {
+      window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+    });
+    await page.waitForTimeout(30);
+    await page.locator('#nav-about').click();
+    await page.waitForFunction(() => document.querySelector('#page-about').classList.contains('show'));
+    // 恢复默认顺序避免影响后续测试
+    await page.evaluate(() => localStorage.removeItem('gr_nav_order'));
+
+    // 10.8 LOL 自动化工具：全拼补字、离线→在线递增 ltIconEpoch、断连清 clientRunning、迟到 running:true 过滤、停止保留进度且抛错可恢复
+    await page.evaluate(async () => {
+      const f = window.backupFixture;
+      f.lolTools.champions = [
+        { id: 126, name: '未来守护者 杰斯', tags: ['Fighter', 'Marksman'], be_price: 2400, owned: false },
+        { id: 39, name: '刀锋舞者 艾瑞莉娅', tags: ['Fighter', 'Assassin'], be_price: 2400, owned: false },
+        { id: 62, name: '齐天大圣 孙悟空', tags: ['Fighter', 'Tank'], be_price: 2400, owned: false }
+      ];
+      f.lolTools.client_connected = false;
+      f.lolTools.client_state = 'disconnected';
+      await openLolTools();
+    });
+    assert.equal(await page.evaluate(() => matchChampFuzzy(lolToolsState.champions.find(c => c.id === 126), 'jiesi')), true, 'LT_PY_MAP must match jiesi');
+    assert.equal(await page.evaluate(() => matchChampFuzzy(lolToolsState.champions.find(c => c.id === 39), 'airuiliya')), true, 'LT_PY_MAP must match airuiliya');
+    assert.equal(await page.evaluate(() => matchChampFuzzy(lolToolsState.champions.find(c => c.id === 62), 'sunwukong')), true, 'LT_PY_MAP must match sunwukong');
+    const epochBefore = await page.evaluate(() => ltIconEpoch);
+    await page.evaluate(async () => {
+      const f = window.backupFixture;
+      f.lolTools.client_connected = true;
+      f.lolTools.client_state = 'ready';
+      f.lolTools.blue_essence = 5000;
+      await refreshLolTools({ silent: true });
+    });
+    assert.equal(await page.evaluate(() => ltIconEpoch) > epochBefore, true, 'Offline->ready transition must bump ltIconEpoch');
+    await page.evaluate(async () => {
+      const f = window.backupFixture;
+      f.lolTools.client_connected = false;
+      f.lolTools.client_state = 'disconnected';
+      await refreshLolTools({ silent: true });
+    });
+    assert.equal(await page.evaluate(() => lolToolsState.clientRunning), false, 'Disconnected snapshot must reset clientRunning');
+    // 迟到的已结束 run_id running:true 事件不锁死 UI
+    await page.evaluate(() => {
+      applyLolToolsProgress({ run_id: 9999, running: false, finished: true, done: 1, total: 1, succeeded: 1, failed: 0, message: '完成' });
+      applyLolToolsProgress({ run_id: 9999, running: true, done: 0, total: 1, phase: 'buying', message: '迟到旧事件' });
+    });
+    assert.equal(await page.evaluate(() => lolToolsState.running), false, 'Late running:true for finished run_id must be ignored');
+    // 点击停止保留进度，且 lol_tools_stop 抛错可恢复
+    await page.evaluate(() => {
+      window.backupFixture.failLolStop = true;
+      applyLolToolsProgress({ run_id: 10001, running: true, done: 3, total: 10, phase: 'buying', message: '正在购买第 4 位' });
+    });
+    await page.locator('#ltStopBtn').click();
+    await page.waitForFunction(() => !lolToolsState.stopping);
+    assert.equal(await page.locator('#ltProgressCount').textContent(), '3/10', 'Stop button must preserve progress count');
+    assert.equal(await page.locator('#ltStopBtn').isDisabled(), false, 'Failed stop IPC must re-enable stop button');
+    await page.evaluate(() => {
+      window.backupFixture.failLolStop = false;
+      applyLolToolsProgress({ run_id: 10001, running: false, finished: true, cancelled: true, done: 3, total: 10, succeeded: 3, failed: 0, message: '已停止' });
+    });
+    console.log('PASS v0.1.32 regressions: rail drag eatClick, soft recognize tint, portable name dedup, IME guard, cover badge reset, concurrent settings rollback, log clamp/kbd copy, LOL pinyin/iconEpoch/disconnect/late-event/stop-recovery');
 
     await page.evaluate(()=>{
       const ids=[...document.querySelector('.rail').children].map(node=>node.id).filter(Boolean);

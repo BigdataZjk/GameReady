@@ -903,12 +903,25 @@ impl Remote {
             // 先原子移走整个目录。旧批次的唯一临时路径失效，无法覆盖新批次。
             let abandoned = format!("{lock}.abandoned-{}", Uuid::new_v4());
             self.sftp.rename(lock, &abandoned).await.map_err(|_| error("remote_busy", "远程锁已变化，稍后重试", true))?;
-            for f in files { self.remove(&format!("{abandoned}/{}", f.filename)).await?; }
-            self.sftp.rmdir(abandoned).await.map_err(|e| sftp_error("清理中断的写锁", e))?;
+            // 必须在 rename 之后再重新列举目录内文件并清理，避免并发写入漏删导致永久阻断
+            if let Ok(abandoned_files) = self.lock_files(&abandoned).await {
+                for f in abandoned_files {
+                    if let Err(e) = self.remove(&format!("{abandoned}/{}", f.filename)).await {
+                        crate::log("acct", "清理旧备份锁文件失败", &e.message, false);
+                    }
+                }
+            }
+            if let Err(e) = self.sftp.rmdir(&abandoned).await {
+                crate::log("acct", "清理中断的备份锁目录失败", &format!("{e}"), false);
+            }
             self.sftp.mkdir(lock, FileAttributes::default()).await.map_err(|_| error("remote_busy", "其他设备已取得远程写锁，稍后重试", true))?;
         }
         let owner = format!("{client_id}-{}", Uuid::new_v4());
-        self.write(&format!("{lock}/owner-{owner}"), b"", true).await?;
+        if let Err(e) = self.write(&format!("{lock}/owner-{owner}"), b"", true).await {
+            // 建锁半失败立即尝试回滚空锁目录，避免本机干等 600s 租约过期
+            let _ = self.sftp.rmdir(lock).await;
+            return Err(e);
+        }
         Ok(owner)
     }
 
@@ -1221,8 +1234,29 @@ pub async fn sync(force: bool, account: Option<&str>) -> Result<Snapshot> {
     }
 }
 
+fn recover_stuck_syncing(s: &mut Store) -> bool {
+    if s.status != "syncing" {
+        return false;
+    }
+    s.status = if !s.config.enabled && s.queue.is_empty() {
+        "disabled".into()
+    } else if s.queue.is_empty() {
+        "idle".into()
+    } else {
+        "pending".into()
+    };
+    s.message = "检测到上次同步未正常结束，已自动恢复状态".into();
+    true
+}
+
 pub fn start(app: tauri::AppHandle) {
     let _ = APP.set(app);
+    // 启动前收敛可能因强杀/崩溃遗留在磁盘的 syncing 状态，避免永久锁死备份 UI
+    let _ = edit_local_at_returning(
+        &crate::creds_path(),
+        || backup_settings::resolved(Game::Steam).ok(),
+        |s| Ok(recover_stuck_syncing(s)),
+    );
     tauri::async_runtime::spawn(async {
         loop {
             let sync_result = sync(false, None).await;

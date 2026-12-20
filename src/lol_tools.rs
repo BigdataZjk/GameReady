@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -30,16 +30,29 @@ const WALLET_SETTLE_RETRY_DELAY: Duration = Duration::from_millis(250);
 const WALLET_SETTLE_MAX_RETRIES: usize = 2;
 const MAX_FAILURE_REASONS: usize = 5;
 
+#[derive(Default)]
+struct TaskRuntimeState {
+    active_run_id: Option<u64>,
+    current: Option<LolToolProgress>,
+    app: Option<AppHandle>,
+}
+
 static TASK_RUNNING: AtomicBool = AtomicBool::new(false);
 static TASK_GEN: AtomicU64 = AtomicU64::new(0);
 static TASK_CANCEL: AtomicBool = AtomicBool::new(false);
 static TASK_CANCEL_NOTIFY: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
-static TASK_STATE: LazyLock<Mutex<Option<LolToolProgress>>> = LazyLock::new(|| Mutex::new(None));
-static ACTIVE_APP: LazyLock<Mutex<Option<AppHandle>>> = LazyLock::new(|| Mutex::new(None));
+static TASK_STATE: LazyLock<Mutex<TaskRuntimeState>> =
+    LazyLock::new(|| Mutex::new(TaskRuntimeState::default()));
 static CONFIG_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static LCU_CREDS_CACHE: LazyLock<Mutex<Option<(LcuCredentials, Instant)>>> =
     LazyLock::new(|| Mutex::new(None));
+static LCU_OFFLINE_CACHE: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
+static LCU_DISCOVER_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+static ICON_INFLIGHT: LazyLock<Mutex<HashMap<i32, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 const LCU_CREDS_CACHE_TTL: Duration = Duration::from_secs(10);
+const LCU_OFFLINE_CACHE_TTL: Duration = Duration::from_millis(2500);
 
 static LCU_READ_HTTP: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
     reqwest::Client::builder()
@@ -436,7 +449,21 @@ fn parse_config_bytes(bytes: &[u8]) -> Result<LolToolsConfig, serde_json::Error>
     serde_json::from_slice(trimmed)
 }
 
-fn load_config_checked(path: &Path) -> Result<LolToolsConfig, String> {
+#[derive(Debug)]
+enum LoadConfigError {
+    Io(String),
+    Corrupt(String),
+}
+
+impl LoadConfigError {
+    fn message(&self) -> &str {
+        match self {
+            Self::Io(s) | Self::Corrupt(s) => s,
+        }
+    }
+}
+
+fn load_config_checked(path: &Path) -> Result<LolToolsConfig, LoadConfigError> {
     let bak = backup_config_path(path);
     match read_file_with_retry(path) {
         Ok(bytes) => match parse_config_bytes(&bytes) {
@@ -455,7 +482,9 @@ fn load_config_checked(path: &Path) -> Result<LolToolsConfig, String> {
                         return Ok(cfg);
                     }
                 }
-                Err(format!("解析 LOL 工具配置失败：{main_parse_err}"))
+                Err(LoadConfigError::Corrupt(format!(
+                    "解析 LOL 工具配置失败：{main_parse_err}"
+                )))
             }
         },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -471,14 +500,16 @@ fn load_config_checked(path: &Path) -> Result<LolToolsConfig, String> {
                         );
                         Ok(cfg)
                     }
-                    Err(bak_parse_err) => {
-                        Err(format!("LOL 工具热备配置解析失败：{bak_parse_err}"))
-                    }
+                    Err(bak_parse_err) => Err(LoadConfigError::Corrupt(format!(
+                        "LOL 工具热备配置解析失败：{bak_parse_err}"
+                    ))),
                 },
                 Err(bak_err) if bak_err.kind() == std::io::ErrorKind::NotFound => {
                     Ok(LolToolsConfig::default())
                 }
-                Err(bak_err) => Err(format!("读取 LOL 工具热备配置失败：{bak_err}")),
+                Err(bak_err) => Err(LoadConfigError::Io(format!(
+                    "读取 LOL 工具热备配置失败：{bak_err}"
+                ))),
             }
         }
         Err(main_io_err) => {
@@ -494,7 +525,9 @@ fn load_config_checked(path: &Path) -> Result<LolToolsConfig, String> {
                     return Ok(cfg);
                 }
             }
-            Err(format!("读取 LOL 工具配置失败：{main_io_err}"))
+            Err(LoadConfigError::Io(format!(
+                "读取 LOL 工具配置失败：{main_io_err}"
+            )))
         }
     }
 }
@@ -520,7 +553,7 @@ fn load_config() -> LolToolsConfig {
     match load_config_checked(&config_path()) {
         Ok(cfg) => cfg,
         Err(e) => {
-            crate::log("lol", "读取 LOL 工具配置失败", &e, false);
+            crate::log("lol", "读取 LOL 工具配置失败", e.message(), false);
             LolToolsConfig::default()
         }
     }
@@ -533,9 +566,13 @@ where
     let _guard = lock_mutex(&CONFIG_LOCK);
     let mut cfg = match load_config_checked(path) {
         Ok(cfg) => cfg,
-        Err(err) => {
+        Err(LoadConfigError::Io(err)) => {
+            return Err(format!("配置暂不可读，已放弃覆写以保护原有队列：{err}"));
+        }
+        Err(LoadConfigError::Corrupt(err)) => {
             if path.exists() {
-                let _ = fs::copy(path, corrupt_config_path(path));
+                fs::copy(path, corrupt_config_path(path))
+                    .map_err(|e| format!("备份损坏配置失败，已放弃覆写：{e}"))?;
             }
             crate::log("lol", "LOL 工具配置异常并已备份", &err, false);
             LolToolsConfig::default()
@@ -553,7 +590,7 @@ fn update_champions_cache_at(
     new_cache: Vec<CachedChampion>,
 ) -> Result<LolToolsConfig, String> {
     let _guard = lock_mutex(&CONFIG_LOCK);
-    let mut cfg = load_config_checked(path)?;
+    let mut cfg = load_config_checked(path).map_err(|e| e.message().to_string())?;
     if !new_cache.is_empty() && cfg.champions_cache != new_cache {
         cfg.champions_cache = new_cache;
         save_config_to(path, &cfg)?;
@@ -1062,23 +1099,21 @@ fn evaluate_purchase_response(status: u16, body: &str) -> PurchaseEvalOutcome {
         return PurchaseEvalOutcome::Error(classify_http_error(status, None, msg));
     }
 
-    // 4. HTTP 2xx 且无错误字段：核查 transactions 是否显式为空数组
+    // 4. HTTP 2xx 且无错误字段：仅在 transactions 明确非空时直接确认成交，其余情况统一回查钱包确认
     if let Some(ref val) = parsed {
         let use_rms = val
             .get("useRMSConfirmation")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if let Some(obj) = val.as_object() {
-            if let Some(tx) = obj.get("transactions").and_then(|v| v.as_array()) {
-                if tx.is_empty() {
-                    return PurchaseEvalOutcome::EmptyTransactions { use_rms };
-                }
+        if let Some(tx) = val.get("transactions").and_then(|v| v.as_array()) {
+            if !tx.is_empty() {
+                return PurchaseEvalOutcome::Confirmed { use_rms };
             }
         }
-        return PurchaseEvalOutcome::Confirmed { use_rms };
+        return PurchaseEvalOutcome::EmptyTransactions { use_rms };
     }
 
-    PurchaseEvalOutcome::Confirmed { use_rms: false }
+    PurchaseEvalOutcome::EmptyTransactions { use_rms: false }
 }
 
 /// 当响应明确为 `transactions: []` 时，通过钱包扣款核验确认是否成交。
@@ -1233,10 +1268,23 @@ fn push_failure_reason(reasons: &mut Vec<String>, reason: String) {
 
 fn cache_lcu_creds(creds: &LcuCredentials) {
     *lock_mutex(&LCU_CREDS_CACHE) = Some((creds.clone(), Instant::now()));
+    *lock_mutex(&LCU_OFFLINE_CACHE) = None;
 }
 
 fn clear_lcu_creds_cache() {
     *lock_mutex(&LCU_CREDS_CACHE) = None;
+    *lock_mutex(&LCU_OFFLINE_CACHE) = None;
+}
+
+fn mark_lcu_offline() {
+    *lock_mutex(&LCU_OFFLINE_CACHE) = Some(Instant::now());
+}
+
+fn is_lcu_offline_cached() -> bool {
+    let guard = lock_mutex(&LCU_OFFLINE_CACHE);
+    guard
+        .as_ref()
+        .is_some_and(|at| at.elapsed() < LCU_OFFLINE_CACHE_TTL)
 }
 
 fn get_cached_lcu_creds() -> Option<LcuCredentials> {
@@ -1247,6 +1295,13 @@ fn get_cached_lcu_creds() -> Option<LcuCredentials> {
         }
     }
     None
+}
+
+fn icon_inflight_lock(id: i32) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = lock_mutex(&ICON_INFLIGHT);
+    map.entry(id)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
 fn parse_icon_champion_id(path: &str) -> Option<i32> {
@@ -1283,21 +1338,47 @@ struct LcuClient {
 
 impl LcuClient {
     async fn connect_async() -> Result<Self, String> {
-        let creds = discover_lcu_async()
-            .await
-            .ok_or_else(|| "未检测到已登录的 LOL 客户端（LeagueClientUx.exe）".to_string())?;
-        cache_lcu_creds(&creds);
-        Self::from_creds(creds)
+        let _discover = LCU_DISCOVER_LOCK.lock().await;
+        let creds = discover_lcu_async().await;
+        match creds {
+            Some(c) => {
+                cache_lcu_creds(&c);
+                Self::from_creds(c)
+            }
+            None => {
+                mark_lcu_offline();
+                Err("未检测到已登录的 LOL 客户端（LeagueClientUx.exe）".to_string())
+            }
+        }
     }
 
     async fn connect_cached_async() -> Result<Self, String> {
         if let Some(creds) = get_cached_lcu_creds() {
             return Self::from_creds(creds);
         }
-        Self::connect_async().await
+        if is_lcu_offline_cached() {
+            return Err("未检测到已登录的 LOL 客户端（LeagueClientUx.exe）".to_string());
+        }
+        let _discover = LCU_DISCOVER_LOCK.lock().await;
+        if let Some(creds) = get_cached_lcu_creds() {
+            return Self::from_creds(creds);
+        }
+        if is_lcu_offline_cached() {
+            return Err("未检测到已登录的 LOL 客户端（LeagueClientUx.exe）".to_string());
+        }
+        match discover_lcu_async().await {
+            Some(c) => {
+                cache_lcu_creds(&c);
+                Self::from_creds(c)
+            }
+            None => {
+                mark_lcu_offline();
+                Err("未检测到已登录的 LOL 客户端（LeagueClientUx.exe）".to_string())
+            }
+        }
     }
 
-    async fn champion_icon_bytes(&self, id: i32) -> Option<Vec<u8>> {
+    async fn champion_icon_bytes_once(&self, id: i32) -> Result<Option<Vec<u8>>, bool> {
         let url = format!("{}/lol-game-data/assets/v1/champion-icons/{id}.png", self.base);
         let resp = match self
             .read_http
@@ -1309,20 +1390,22 @@ impl LcuClient {
             Ok(r) => r,
             Err(_) => {
                 clear_lcu_creds_cache();
-                return None;
+                return Err(true);
             }
         };
         let status = resp.status();
         if status.as_u16() == 401 || status.as_u16() == 403 {
             clear_lcu_creds_cache();
-            return None;
+            return Err(true);
         }
         if !status.is_success() {
-            return None;
+            return Ok(None);
         }
-        let bytes = resp.bytes().await.ok()?;
-        let vec = bytes.to_vec();
-        is_valid_png(&vec).then_some(vec)
+        let bytes = match resp.bytes().await {
+            Ok(b) => b.to_vec(),
+            Err(_) => return Ok(None),
+        };
+        Ok(is_valid_png(&bytes).then_some(bytes))
     }
 
     fn from_creds(creds: LcuCredentials) -> Result<Self, String> {
@@ -1931,16 +2014,22 @@ fn select_keyless_open_recipe(recipes: &[LootRecipe], loot_id: &str) -> Option<S
 }
 
 fn publish_progress(app: &AppHandle, mut progress: LolToolProgress) {
+    // 严格在 TASK_STATE 锁内更新状态并发射事件，杜绝停止态/终态乱序到达前端
+    let mut st = lock_mutex(&TASK_STATE);
+    if st.active_run_id != Some(progress.run_id) {
+        return;
+    }
     if !progress.finished && TASK_CANCEL.load(Ordering::SeqCst) {
         progress.stopping = true;
     }
-    {
-        let mut st = lock_mutex(&TASK_STATE);
-        *st = if progress.running {
-            Some(progress.clone())
-        } else {
-            None
-        };
+    if progress.finished {
+        st.active_run_id = None;
+        st.current = None;
+    } else if progress.running {
+        st.current = Some(progress.clone());
+    } else {
+        st.active_run_id = None;
+        st.current = None;
     }
     let _ = app.emit("lol-tools-progress", &progress);
 }
@@ -1966,33 +2055,41 @@ impl TaskGuard {
 
 impl Drop for TaskGuard {
     fn drop(&mut self) {
-        *lock_mutex(&ACTIVE_APP) = None;
-        let prev = lock_mutex(&TASK_STATE).take();
-        TASK_RUNNING.store(false, Ordering::SeqCst);
-
-        if !self.finished_emitted.load(Ordering::SeqCst) {
-            let err_msg = lock_mutex(&self.error_reason).take();
-            let was_cancelled = TASK_CANCEL.load(Ordering::SeqCst);
-            let mut final_prog = prev.unwrap_or_else(|| {
-                LolToolProgress::new(&self.task, self.run_id, "done", "任务已中止")
-            });
-            final_prog.running = false;
-            final_prog.finished = true;
-            final_prog.stopping = false;
-            final_prog.cancelled = was_cancelled;
-            final_prog.phase = "done".to_string();
-            final_prog.retry_in_secs = None;
-            final_prog.current_item = None;
-            if let Some(err) = err_msg {
-                final_prog.message = err.clone();
-                push_failure_reason(&mut final_prog.failure_reasons, err);
-            } else if was_cancelled {
-                final_prog.message = "已手动停止任务".to_string();
-            } else if final_prog.message.is_empty() {
-                final_prog.message = "任务异常中止".to_string();
+        let was_cancelled = TASK_CANCEL.load(Ordering::SeqCst);
+        let err_msg = lock_mutex(&self.error_reason).take();
+        {
+            let mut st = lock_mutex(&TASK_STATE);
+            let prev = st.current.take();
+            if !self.finished_emitted.load(Ordering::SeqCst)
+                && st.active_run_id == Some(self.run_id)
+            {
+                let mut final_prog = prev.unwrap_or_else(|| {
+                    LolToolProgress::new(&self.task, self.run_id, "done", "任务已中止")
+                });
+                final_prog.running = false;
+                final_prog.finished = true;
+                final_prog.stopping = false;
+                final_prog.cancelled = was_cancelled;
+                final_prog.phase = "done".to_string();
+                final_prog.retry_in_secs = None;
+                final_prog.current_item = None;
+                if let Some(err) = err_msg {
+                    final_prog.message = err.clone();
+                    push_failure_reason(&mut final_prog.failure_reasons, err);
+                } else if was_cancelled {
+                    final_prog.message = "已手动停止任务".to_string();
+                } else if final_prog.message.is_empty() {
+                    final_prog.message = "任务异常中止".to_string();
+                }
+                let _ = self.app.emit("lol-tools-progress", &final_prog);
             }
-            let _ = self.app.emit("lol-tools-progress", &final_prog);
+            if st.active_run_id == Some(self.run_id) {
+                st.active_run_id = None;
+                st.app = None;
+            }
         }
+        // 最后释放任务运行标志，保证旧任务终态一定先于新任务开始
+        TASK_RUNNING.store(false, Ordering::SeqCst);
     }
 }
 
@@ -2005,9 +2102,14 @@ fn begin_task(app: &AppHandle, task: &str) -> Result<TaskGuard, String> {
     }
     TASK_CANCEL.store(false, Ordering::SeqCst);
     let run_id = TASK_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    *lock_mutex(&ACTIVE_APP) = Some(app.clone());
     let initial = LolToolProgress::new(task, run_id, "connecting", "正在连接 LOL 客户端…");
-    publish_progress(app, initial);
+    {
+        let mut st = lock_mutex(&TASK_STATE);
+        st.active_run_id = Some(run_id);
+        st.current = Some(initial.clone());
+        st.app = Some(app.clone());
+        let _ = app.emit("lol-tools-progress", &initial);
+    }
     Ok(TaskGuard {
         app: app.clone(),
         task: task.to_string(),
@@ -2097,7 +2199,7 @@ pub async fn lol_tools_snapshot() -> Result<LolToolsSnapshot, String> {
     let cfg = tokio::task::spawn_blocking(load_config)
         .await
         .unwrap_or_else(|_| load_config());
-    let running_task = lock_mutex(&TASK_STATE).clone();
+    let running_task = lock_mutex(&TASK_STATE).current.clone();
     let offline_snapshot = |cfg: LolToolsConfig, running_task: Option<LolToolProgress>| {
         let champions = cfg
             .champions_cache
@@ -2192,7 +2294,9 @@ pub async fn lol_tools_snapshot() -> Result<LolToolsSnapshot, String> {
                 .await
                 .unwrap_or_else(|_| load_config())
             } else {
-                cfg
+                tokio::task::spawn_blocking(load_config)
+                    .await
+                    .unwrap_or(cfg)
             };
             (list, None, updated_cfg)
         }
@@ -2225,7 +2329,7 @@ pub async fn lol_tools_snapshot() -> Result<LolToolsSnapshot, String> {
     let client_state = if ready { "ready" } else { "launching" }.to_string();
     let final_error = if !ready {
         client_error.or_else(|| {
-            Some("LOL 客户端正在启动或尚未进入大厅，请登录完成后点击刷新".to_string())
+            Some("LOL 客户端正在启动或尚未进入大厅，进入大厅后将自动同步".to_string())
         })
     } else {
         None
@@ -2281,24 +2385,19 @@ pub fn lol_tools_stop() -> Result<(), String> {
     if TASK_RUNNING.load(Ordering::SeqCst) {
         TASK_CANCEL.store(true, Ordering::SeqCst);
         TASK_CANCEL_NOTIFY.notify_waiters();
-        let stopping_progress = {
-            let mut st = lock_mutex(&TASK_STATE);
-            if let Some(ref mut prog) = *st {
+        // 在同一 TASK_STATE 锁内发出 stopping 态，杜绝释放锁后晚于终态事件发射导致前端锁死
+        let mut st = lock_mutex(&TASK_STATE);
+        if st.active_run_id.is_some() {
+            if let Some(ref mut prog) = st.current {
                 if prog.running && !prog.stopping {
                     prog.stopping = true;
                     prog.retry_in_secs = None;
                     prog.message = "正在停止任务…".to_string();
-                    Some(prog.clone())
-                } else {
-                    None
+                    let snapshot = prog.clone();
+                    if let Some(ref app) = st.app {
+                        let _ = app.emit("lol-tools-progress", &snapshot);
+                    }
                 }
-            } else {
-                None
-            }
-        };
-        if let Some(prog) = stopping_progress {
-            if let Some(app) = lock_mutex(&ACTIVE_APP).clone() {
-                let _ = app.emit("lol-tools-progress", &prog);
             }
         }
     }
@@ -2309,7 +2408,9 @@ pub fn lol_tools_stop() -> Result<(), String> {
 pub async fn lol_tools_buy_champions(app: AppHandle) -> Result<LolToolProgress, String> {
     let guard = begin_task(&app, "buy_champions")?;
     let run_id = guard.run_id;
-    let cfg = load_config();
+    let cfg = tokio::task::spawn_blocking(load_config)
+        .await
+        .unwrap_or_else(|_| load_config());
 
     let client = match run_cancelable(LcuClient::connect_async()).await {
         Some(Ok(c)) => c,
@@ -2368,7 +2469,12 @@ pub async fn lol_tools_buy_champions(app: AppHandle) -> Result<LolToolProgress, 
         current_be,
     );
 
-    let total = plan.to_buy.len();
+    let mut queue = plan.to_buy;
+    let mut total = queue.len();
+    let mut owned_override_ids: HashSet<i32> = HashSet::new();
+    let mut attempted_ids: HashSet<i32> = HashSet::new();
+    let mut effective_stopped_by = plan.stopped_by_priority.clone();
+    let mut idx = 0usize;
     let mut done = 0usize;
     let mut succeeded = 0usize;
     let mut failed = 0usize;
@@ -2399,7 +2505,9 @@ pub async fn lol_tools_buy_champions(app: AppHandle) -> Result<LolToolProgress, 
         publish_progress(&app, start_prog);
     }
 
-    for (idx, champ) in plan.to_buy.into_iter().enumerate() {
+    while idx < queue.len() {
+        let champ = queue[idx].clone();
+        idx += 1;
         if TASK_CANCEL.load(Ordering::SeqCst) {
             cancelled = true;
             break;
@@ -2413,6 +2521,7 @@ pub async fn lol_tools_buy_champions(app: AppHandle) -> Result<LolToolProgress, 
             skipped += 1;
             continue;
         }
+        attempted_ids.insert(champ.id);
 
         done += 1;
         let mut step_prog = LolToolProgress::new(
@@ -2503,23 +2612,26 @@ pub async fn lol_tools_buy_champions(app: AppHandle) -> Result<LolToolProgress, 
             PurchaseEvalOutcome::EmptyTransactions { use_rms } => {
                 use_rms_hint = use_rms;
                 if use_rms && sleep_cancelable(Duration::from_millis(250)).await {
+                    done = done.saturating_sub(1);
                     cancelled = true;
                     break;
                 }
                 let mut actual_be = client.wallet_be_quick().await;
                 if TASK_CANCEL.load(Ordering::SeqCst) {
+                    done = done.saturating_sub(1);
                     cancelled = true;
                     break;
                 }
-                if !verify_empty_transactions_deducted(current_be, actual_be, champ.be_price)
-                    && !use_rms
-                {
-                    if sleep_cancelable(Duration::from_millis(250)).await {
+                if !verify_empty_transactions_deducted(current_be, actual_be, champ.be_price) {
+                    let retry_wait = if use_rms { 400 } else { 250 };
+                    if sleep_cancelable(Duration::from_millis(retry_wait)).await {
+                        done = done.saturating_sub(1);
                         cancelled = true;
                         break;
                     }
                     actual_be = client.wallet_be_quick().await;
                     if TASK_CANCEL.load(Ordering::SeqCst) {
+                        done = done.saturating_sub(1);
                         cancelled = true;
                         break;
                     }
@@ -2544,12 +2656,35 @@ pub async fn lol_tools_buy_champions(app: AppHandle) -> Result<LolToolProgress, 
             }
             PurchaseEvalOutcome::AlreadyOwned => {
                 skipped += 1;
+                owned_override_ids.insert(champ.id);
                 crate::log(
                     "lol",
                     &format!("跳过已拥有英雄：{}", champ.name),
                     &format!("商店返回 ALREADY_OWNED，耗时 {}ms", last_rtt.as_millis()),
                     true,
                 );
+                // 未扣款：动态重算剩余优先与补齐候选，避免静态规划因旧状态截断后续可购英雄
+                if effective_stopped_by.is_some() {
+                    let remaining_champs: Vec<ChampionEntry> = champions
+                        .iter()
+                        .filter(|c| !attempted_ids.contains(&c.id) && !owned_override_ids.contains(&c.id))
+                        .cloned()
+                        .collect();
+                    let next_plan = plan_affordable_champions(
+                        &remaining_champs,
+                        &cfg.priority_champions,
+                        cfg.fill_cheapest_after_priority,
+                        cfg.stop_on_unaffordable_priority,
+                        current_be,
+                    );
+                    effective_stopped_by = next_plan.stopped_by_priority;
+                    for extra in next_plan.to_buy {
+                        if !queue.iter().any(|q| q.id == extra.id) {
+                            queue.push(extra);
+                        }
+                    }
+                    total = queue.len();
+                }
             }
             PurchaseEvalOutcome::Error(err) => {
                 fail_err = Some(err);
@@ -2566,7 +2701,7 @@ pub async fn lol_tools_buy_champions(app: AppHandle) -> Result<LolToolProgress, 
             }
             bought_names.push(champ.name.clone());
 
-            let has_more = idx + 1 < total;
+            let has_more = idx < queue.len();
             if has_more {
                 let mut done_prog = step_prog.clone();
                 done_prog.succeeded = succeeded;
@@ -2623,6 +2758,7 @@ pub async fn lol_tools_buy_champions(app: AppHandle) -> Result<LolToolProgress, 
             );
 
             if err.kind == LcuErrorKind::Disconnected {
+                clear_lcu_creds_cache();
                 abort_reason = Some(err.message);
                 break;
             }
@@ -2639,11 +2775,11 @@ pub async fn lol_tools_buy_champions(app: AppHandle) -> Result<LolToolProgress, 
                 break;
             }
             let fail_delay = pacer.on_failure();
-            if idx + 1 < total && sleep_cancelable(fail_delay).await {
+            if idx < queue.len() && sleep_cancelable(fail_delay).await {
                 cancelled = true;
                 break;
             }
-        } else if idx + 1 < total && sleep_cancelable(Duration::from_millis(200)).await {
+        } else if idx < queue.len() && sleep_cancelable(Duration::from_millis(200)).await {
             cancelled = true;
             break;
         }
@@ -2663,6 +2799,10 @@ pub async fn lol_tools_buy_champions(app: AppHandle) -> Result<LolToolProgress, 
         String::new()
     };
 
+    let verified_blocked = runtime_stopped_by_priority
+        .or(effective_stopped_by)
+        .filter(|b| final_be < b.be_price);
+
     let summary = if cancelled {
         format!(
             "已手动停止：购入 {succeeded} 个{skip_part}，失败 {failed} 个，消耗 {spent_be} 蓝精萃，剩余 {final_be}"
@@ -2680,7 +2820,7 @@ pub async fn lol_tools_buy_champions(app: AppHandle) -> Result<LolToolProgress, 
             "优先队列为空且未开启低价补齐，请先添加英雄或开启补齐开关".to_string()
         } else if plan.unowned_candidate_count == 0 {
             "所有候选英雄均已拥有，无需购买".to_string()
-        } else if let Some(ref blocked) = plan.stopped_by_priority {
+        } else if let Some(ref blocked) = verified_blocked {
             format!(
                 "优先英雄「{}」需 {} 蓝精萃，当前仅余 {final_be}（已开启遇买不起优先英雄时停止，未消耗预算）",
                 blocked.name, blocked.be_price
@@ -2690,7 +2830,7 @@ pub async fn lol_tools_buy_champions(app: AppHandle) -> Result<LolToolProgress, 
         } else {
             format!("无可购买英雄（当前蓝精萃 {final_be}）")
         }
-    } else if let Some(ref blocked) = runtime_stopped_by_priority.or(plan.stopped_by_priority) {
+    } else if let Some(ref blocked) = verified_blocked {
         format!(
             "购买完成（遇优先英雄「{}」余额不足已停止，需 {} 蓝精萃）：购入 {succeeded} 个{skip_part}，失败 {failed} 个，消耗 {spent_be} 蓝精萃，剩余 {final_be}",
             blocked.name, blocked.be_price
@@ -2913,10 +3053,11 @@ async fn disenchant_items(
                     break;
                 }
                 CraftAttemptOutcome::Err(err, rtt, attempts) => {
+                    let mut skip_outer_sleep = false;
                     if err.kind == LcuErrorKind::Disconnected {
-                        let c = chunk as usize;
-                        stats.done += c;
-                        stats.failed += c;
+                        clear_lcu_creds_cache();
+                        stats.done += 1;
+                        stats.failed += 1;
                         push_failure_reason(
                             &mut stats.failure_reasons,
                             format!("{label}：{}", err.message),
@@ -2932,12 +3073,15 @@ async fn disenchant_items(
                     }
                     if chunk > 1 {
                         // 高堆叠批次失败自动降级为 repeat = 1 逐件分解
+                        skip_outer_sleep = true;
+                        let mut deterministic_reject = false;
                         crate::log(
                             "lol",
                             &format!("批量分解降级逐件：{label}（×{chunk}）"),
                             &err.log_detail(rtt.as_millis(), attempts),
                             false,
                         );
+                        let mut handled_in_chunk = 0u32;
                         for _ in 0..chunk {
                             if TASK_CANCEL.load(Ordering::SeqCst) {
                                 stats.cancelled = true;
@@ -2972,6 +3116,7 @@ async fn disenchant_items(
                             .await
                             {
                                 CraftAttemptOutcome::Ok => {
+                                    handled_in_chunk += 1;
                                     stats.done += 1;
                                     stats.succeeded += 1;
                                     stats.gained += item.disenchant_value;
@@ -2981,6 +3126,7 @@ async fn disenchant_items(
                                     break;
                                 }
                                 CraftAttemptOutcome::Err(se, srtt, sattempts) => {
+                                    handled_in_chunk += 1;
                                     stats.done += 1;
                                     stats.failed += 1;
                                     push_failure_reason(
@@ -2994,7 +3140,18 @@ async fn disenchant_items(
                                         false,
                                     );
                                     if se.kind == LcuErrorKind::Disconnected {
+                                        clear_lcu_creds_cache();
                                         stats.abort_reason = Some(se.message);
+                                        break;
+                                    }
+                                    if se.kind == LcuErrorKind::Rejected {
+                                        // 确定性业务拒单：立即跳过同 lootId 剩余堆叠，避免无效轰炸
+                                        deterministic_reject = true;
+                                        let rest_unhandled = remaining.saturating_sub(handled_in_chunk);
+                                        if rest_unhandled > 0 {
+                                            stats.done += rest_unhandled as usize;
+                                            stats.failed += rest_unhandled as usize;
+                                        }
                                         break;
                                     }
                                 }
@@ -3004,8 +3161,10 @@ async fn disenchant_items(
                                 break;
                             }
                         }
-                        remaining -= chunk;
-                        if stats.cancelled || stats.abort_reason.is_some() {
+                        if !deterministic_reject {
+                            remaining = remaining.saturating_sub(chunk);
+                        }
+                        if stats.cancelled || stats.abort_reason.is_some() || deterministic_reject {
                             break;
                         }
                     } else {
@@ -3022,6 +3181,14 @@ async fn disenchant_items(
                             &err.log_detail(rtt.as_millis(), attempts),
                             false,
                         );
+                        if err.kind == LcuErrorKind::Rejected && remaining > 0 {
+                            stats.done += remaining as usize;
+                            stats.failed += remaining as usize;
+                            break;
+                        }
+                    }
+                    if skip_outer_sleep {
+                        continue;
                     }
                 }
             }
@@ -3101,6 +3268,9 @@ pub async fn lol_tools_disenchant_be(app: AppHandle) -> Result<LolToolProgress, 
 
     let mut opened_capsules = 0usize;
     let mut cap_failed = 0usize;
+    let mut cap_done_total = 0usize;
+    let mut cap_total_all = 0usize;
+    let mut unopenable_caps: HashSet<String> = HashSet::new();
     let mut cancelled = false;
     let mut abort_reason: Option<String> = None;
     let mut cap_failure_reasons: Vec<String> = Vec::new();
@@ -3113,13 +3283,14 @@ pub async fn lol_tools_disenchant_be(app: AppHandle) -> Result<LolToolProgress, 
         }
         let capsules: Vec<LootItem> = loot
             .iter()
-            .filter(|i| is_champion_capsule(i))
+            .filter(|i| is_champion_capsule(i) && !unopenable_caps.contains(&i.loot_id))
             .cloned()
             .collect();
         if capsules.is_empty() {
             break;
         }
         let cap_total: usize = capsules.iter().map(|c| c.count as usize).sum();
+        cap_total_all += cap_total;
         let mut cap_done = 0usize;
         let mut opened_this_round = 0usize;
 
@@ -3140,6 +3311,7 @@ pub async fn lol_tools_disenchant_be(app: AppHandle) -> Result<LolToolProgress, 
                 Some(Ok(r)) => r,
                 Some(Err(e)) => {
                     cap_done += cap.count as usize;
+                    cap_done_total += cap.count as usize;
                     cap_failed += cap.count as usize;
                     push_failure_reason(
                         &mut cap_failure_reasons,
@@ -3159,7 +3331,9 @@ pub async fn lol_tools_disenchant_be(app: AppHandle) -> Result<LolToolProgress, 
                 }
             };
             let Some(recipe_name) = select_keyless_open_recipe(&recipes, &cap.loot_id) else {
+                unopenable_caps.insert(cap.loot_id.clone());
                 cap_done += cap.count as usize;
+                cap_done_total += cap.count as usize;
                 crate::log(
                     "lol",
                     &format!("跳过英雄胶囊（无可用无钥匙开启配方）：{cap_label}"),
@@ -3174,6 +3348,7 @@ pub async fn lol_tools_disenchant_be(app: AppHandle) -> Result<LolToolProgress, 
                     break;
                 }
                 cap_done += 1;
+                cap_done_total += 1;
                 let mut cap_prog = LolToolProgress::new(
                     "disenchant_be",
                     run_id,
@@ -3206,6 +3381,7 @@ pub async fn lol_tools_disenchant_be(app: AppHandle) -> Result<LolToolProgress, 
                     }
                     CraftAttemptOutcome::Cancelled => {
                         cap_done = cap_done.saturating_sub(1);
+                        cap_done_total = cap_done_total.saturating_sub(1);
                         cancelled = true;
                         break;
                     }
@@ -3222,6 +3398,7 @@ pub async fn lol_tools_disenchant_be(app: AppHandle) -> Result<LolToolProgress, 
                             false,
                         );
                         if err.kind == LcuErrorKind::Disconnected {
+                            clear_lcu_creds_cache();
                             abort_reason = Some(err.message);
                             break;
                         }
@@ -3240,8 +3417,10 @@ pub async fn lol_tools_disenchant_be(app: AppHandle) -> Result<LolToolProgress, 
             break;
         }
 
-        // 每轮开完后轮询最多 3 次 × 450ms 等待战利品稳定
-        let mut prev_sig = loot_signature(&loot);
+        // 仅在观测到背包签名相对开胶囊前确实发生变化后，连续两次一致才判稳定，防止 LCU 延迟提前退出
+        let before_sig = loot_signature(&loot);
+        let mut prev_sig = before_sig.clone();
+        let mut saw_change = false;
         for poll in 0..CAPSULE_SETTLE_POLLS {
             if sleep_cancelable(CAPSULE_SETTLE_DELAY).await {
                 cancelled = true;
@@ -3251,7 +3430,10 @@ pub async fn lol_tools_disenchant_be(app: AppHandle) -> Result<LolToolProgress, 
                 Some(Ok(refreshed)) => {
                     let new_sig = loot_signature(&refreshed);
                     loot = refreshed;
-                    if poll > 0 && new_sig == prev_sig {
+                    if new_sig != before_sig {
+                        saw_change = true;
+                    }
+                    if saw_change && poll > 0 && new_sig == prev_sig {
                         break;
                     }
                     prev_sig = new_sig;
@@ -3261,6 +3443,13 @@ pub async fn lol_tools_disenchant_be(app: AppHandle) -> Result<LolToolProgress, 
                     cancelled = true;
                     break;
                 }
+            }
+        }
+        if !cancelled && !saw_change {
+            if sleep_cancelable(CAPSULE_SETTLE_DELAY).await {
+                cancelled = true;
+            } else if let Some(Ok(refreshed)) = run_cancelable(client.player_loot()).await {
+                loot = refreshed;
             }
         }
         if cancelled {
@@ -3297,6 +3486,7 @@ pub async fn lol_tools_disenchant_be(app: AppHandle) -> Result<LolToolProgress, 
         .await
     };
 
+    let cap_aborted = cancelled || abort_reason.is_some();
     let total_failed = cap_failed + stats.failed;
     let final_cancelled = cancelled || stats.cancelled;
     let final_abort = abort_reason.or(stats.abort_reason);
@@ -3356,10 +3546,16 @@ pub async fn lol_tools_disenchant_be(app: AppHandle) -> Result<LolToolProgress, 
         total_failed == 0 && final_abort.is_none(),
     );
 
-    let (final_done, final_total, final_succeeded) = if stats.total == 0 && opened_capsules > 0 {
-        (opened_capsules, opened_capsules, opened_capsules)
+    let (final_done, final_total, final_succeeded) = if cap_aborted {
+        (cap_done_total, cap_total_all.max(cap_done_total), opened_capsules)
+    } else if stats.total == 0 && cap_total_all > 0 {
+        (cap_done_total, cap_total_all, opened_capsules)
     } else {
-        (stats.done, stats.total, stats.succeeded)
+        (
+            cap_done_total + stats.done,
+            cap_total_all + stats.total,
+            opened_capsules + stats.succeeded,
+        )
     };
 
     let mut result = LolToolProgress::new("disenchant_be", run_id, "done", summary);
@@ -3371,7 +3567,7 @@ pub async fn lol_tools_disenchant_be(app: AppHandle) -> Result<LolToolProgress, 
     result.essence_delta = essence_delta;
     result.finished = true;
     result.cancelled = final_cancelled;
-    result.remaining_essence = after_be.or(before_be);
+    result.remaining_essence = after_be.or_else(|| before_be.map(|b| b.saturating_add(stats.gained)));
     result.failure_reasons = all_reasons;
     guard.emit_final(&result);
     Ok(result)
@@ -3516,7 +3712,7 @@ pub async fn lol_tools_disenchant_oe(
     result.essence_delta = essence_delta;
     result.finished = true;
     result.cancelled = stats.cancelled;
-    result.remaining_essence = after_oe.or(before_oe);
+    result.remaining_essence = after_oe.or_else(|| before_oe.map(|b| b.saturating_add(stats.gained)));
     result.failure_reasons = stats.failure_reasons;
     guard.emit_final(&result);
     Ok(result)
@@ -3544,20 +3740,40 @@ fn respond_icon_bytes(
     responder.respond(resp);
 }
 
-async fn fetch_or_cache_champion_icon(id: i32) -> Option<Vec<u8>> {
-    let cache_path = champion_icon_cache_path(id);
-    let read_path = cache_path.clone();
-    if let Ok(Some(cached)) = tokio::task::spawn_blocking(move || {
+async fn read_cached_icon_file(path: &Path) -> Option<Vec<u8>> {
+    let read_path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
         let bytes = fs::read(read_path).ok()?;
         is_valid_png(&bytes).then_some(bytes)
     })
     .await
-    {
+    .ok()
+    .flatten()
+}
+
+async fn fetch_or_cache_champion_icon(id: i32) -> Option<Vec<u8>> {
+    let cache_path = champion_icon_cache_path(id);
+    if let Some(cached) = read_cached_icon_file(&cache_path).await {
         return Some(cached);
     }
 
+    let id_lock = icon_inflight_lock(id);
+    let _guard = id_lock.lock().await;
+    if let Some(cached) = read_cached_icon_file(&cache_path).await {
+        return Some(cached);
+    }
+
+    let had_cached = get_cached_lcu_creds().is_some();
     let client = LcuClient::connect_cached_async().await.ok()?;
-    let bytes = client.champion_icon_bytes(id).await?;
+    let bytes = match client.champion_icon_bytes_once(id).await {
+        Ok(opt) => opt,
+        Err(true) if had_cached => {
+            // 换号或重启客户端后旧凭据失效，清缓存后允许单次重连重试
+            let fresh = LcuClient::connect_async().await.ok()?;
+            fresh.champion_icon_bytes_once(id).await.ok().flatten()
+        }
+        Err(_) => None,
+    }?;
     let to_write = bytes.clone();
     let _ = tokio::task::spawn_blocking(move || {
         let _ = crate::atomic_write(&cache_path, &to_write, false);
@@ -4404,5 +4620,32 @@ mod tests {
         assert!(!is_valid_png(&[0x89, 0x50, 0x4E, 0x47]));
         assert!(!is_valid_png(b"<html>404</html>"));
         assert!(!is_valid_png(&[]));
+    }
+
+    #[test]
+    fn ambiguous_2xx_purchase_body_requires_wallet_check_and_offline_cache_works() {
+        assert_eq!(
+            evaluate_purchase_response(200, "{}"),
+            PurchaseEvalOutcome::EmptyTransactions { use_rms: false }
+        );
+        assert_eq!(
+            evaluate_purchase_response(200, ""),
+            PurchaseEvalOutcome::EmptyTransactions { use_rms: false }
+        );
+        assert_eq!(
+            evaluate_purchase_response(200, "not-json"),
+            PurchaseEvalOutcome::EmptyTransactions { use_rms: false }
+        );
+        assert_eq!(
+            evaluate_purchase_response(200, r#"{"useRMSConfirmation":true}"#),
+            PurchaseEvalOutcome::EmptyTransactions { use_rms: true }
+        );
+
+        clear_lcu_creds_cache();
+        assert!(!is_lcu_offline_cached());
+        mark_lcu_offline();
+        assert!(is_lcu_offline_cached());
+        clear_lcu_creds_cache();
+        assert!(!is_lcu_offline_cached());
     }
 }

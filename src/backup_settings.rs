@@ -74,7 +74,11 @@ fn config(settings: &Settings, game: Game) -> Config {
 }
 fn connection(config: &Config) -> Connection { Connection { host: config.host.clone(), port: config.port, username: config.username.clone(), password: config.password.clone(), fingerprint: config.fingerprint.clone() } }
 fn same_login(a: &Connection, b: &Connection) -> bool { a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port && a.username == b.username && a.password == b.password }
-fn same_settings(a: &Settings, b: &Settings) -> bool { same_login(&a.connection, &b.connection) && a.games == b.games }
+fn same_settings(a: &Settings, b: &Settings) -> bool {
+    same_login(&a.connection, &b.connection)
+        && normalized_path(&a.games.steam.remote_path).ok() == normalized_path(&b.games.steam.remote_path).ok()
+        && normalized_path(&a.games.lol.remote_path).ok() == normalized_path(&b.games.lol.remote_path).ok()
+}
 fn usable(c: &Connection) -> bool { !c.host.is_empty() && c.port != 0 && !c.username.is_empty() && !c.password.is_empty() }
 fn has_connection(c: &Connection) -> bool { !c.host.is_empty() || !c.username.is_empty() || !c.password.is_empty() || !c.fingerprint.is_empty() }
 
@@ -162,7 +166,8 @@ fn migrated(legacy: [(Config, bool); 2]) -> Document {
 fn load_at(file: &Path) -> Result<Document> {
     match fs::read(file) {
         Ok(bytes) => {
-            let doc: Document = serde_json::from_slice(&bytes).map_err(|_| local("Data/backup-settings.json 格式损坏，原文件已保留"))?;
+            let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            let doc: Document = serde_json::from_slice(trimmed).map_err(|_| local("Data/backup-settings.json 格式损坏，原文件已保留"))?;
             if doc.version != 1 { return Err(local("公共备份配置版本不受支持，原文件已保留")); }
             Ok(doc)
         }

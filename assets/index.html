@@ -13,6 +13,7 @@
   --surface-0:#0B0C0F;
   --surface-1:#111318;
   --surface-2:#171A21;
+  --surface-2-hi:#1A1E26;
   --surface-3:#1F232D;
   --surface-4:#282D3A;
 
@@ -62,6 +63,7 @@
   --warn-bd:rgba(217,155,56,0.28);
 
   --err:#E05A64;
+  --err-txt:#F29BA2;
   --err-soft:rgba(224,90,100,0.12);
   --err-bd:rgba(224,90,100,0.28);
 
@@ -113,7 +115,14 @@ body.preview .window{
 .update-badge:focus-visible{ outline:2px solid var(--acc); outline-offset:2px; }
 .titlebar .update-badge{ flex:0 1 auto; min-width:0; margin-left:-2px; font-size:10px; padding:2px 6px; }
 .win-btns{ margin-left:auto; display:flex; gap:2px; flex-shrink:0; }
-.win-btn{ width:34px; height:26px; border:none; border-radius:6px; cursor:pointer; background:transparent; color:var(--txt3); font-size:11.5px; }
+.win-btn{
+  width:34px; height:26px; border:none; border-radius:6px; cursor:pointer;
+  background:transparent; color:var(--txt3); font-size:11.5px;
+  transition:background .14s, color .14s, transform .1s;
+}
+.win-btn:hover{ background:var(--surface-3); color:var(--txt); }
+.win-btn.close:hover{ background:var(--err); color:#fff; }
+.win-btn:active{ transform:scale(.94); }
 .win-btn:focus-visible{ outline:2px solid var(--acc); outline-offset:-2px; }
 #btnMin{ font-size:0; }
 #btnMin::after{ content:""; display:block; width:10px; height:1px; background:currentColor; margin:0 auto; }
@@ -199,6 +208,7 @@ body.rail-dragging{ cursor:grabbing; }
 .ap-list::-webkit-scrollbar,
 .lt-prio-list::-webkit-scrollbar,
 .lt-cand-list::-webkit-scrollbar,
+.lt-prog-failures ul::-webkit-scrollbar,
 .backup-feedback::-webkit-scrollbar{ width:5px; height:5px; }
 .page::-webkit-scrollbar-thumb,
 .modal-body::-webkit-scrollbar-thumb,
@@ -206,13 +216,16 @@ body.rail-dragging{ cursor:grabbing; }
 .ap-list::-webkit-scrollbar-thumb,
 .lt-prio-list::-webkit-scrollbar-thumb,
 .lt-cand-list::-webkit-scrollbar-thumb,
+.lt-prog-failures ul::-webkit-scrollbar-thumb,
 .backup-feedback::-webkit-scrollbar-thumb{ background:var(--surface-3); border-radius:3px; }
 .page::-webkit-scrollbar-thumb:hover,
 .modal-body::-webkit-scrollbar-thumb:hover,
 .log-list::-webkit-scrollbar-thumb:hover,
 .ap-list::-webkit-scrollbar-thumb:hover,
 .lt-prio-list::-webkit-scrollbar-thumb:hover,
-.lt-cand-list::-webkit-scrollbar-thumb:hover{ background:var(--surface-4); }
+.lt-cand-list::-webkit-scrollbar-thumb:hover,
+.lt-prog-failures ul::-webkit-scrollbar-thumb:hover,
+.backup-feedback::-webkit-scrollbar-thumb:hover{ background:var(--surface-4); }
 
 .page-head{ display:flex; align-items:center; gap:9px; flex:none; min-height:28px; }
 .page-head h1{ font-size:17px; font-weight:700; letter-spacing:-.01em; color:var(--txt); line-height:1.25; }
@@ -241,8 +254,9 @@ body.rail-dragging{ cursor:grabbing; }
 }
 .mini-link{
   flex:none; font-size:11px; color:var(--txt2); cursor:pointer; text-decoration:none;
+  display:inline-flex; align-items:center; justify-content:center; min-height:24px;
   border:1px solid var(--border-default); border-radius:6px; padding:2px 8px;
-  background:var(--surface-3); font-family:inherit; line-height:1.45;
+  background:var(--surface-3); font-family:inherit; line-height:1.35;
   transition:color .14s, border-color .14s, background .14s;
 }
 .mini-link:hover{ color:var(--txt); border-color:var(--border-strong); background:var(--surface-4); }
@@ -338,7 +352,6 @@ body.rail-dragging{ cursor:grabbing; }
 }
 .ct-info{ flex:1; min-width:0; }
 .ct-name{ font-size:12.5px; font-weight:600; color:var(--txt); }
-.ct-desc{ display:none; }
 
 /* 开关（无外发光） */
 .toggle{
@@ -380,10 +393,18 @@ body.rail-dragging{ cursor:grabbing; }
 }
 .btn.lol-primary:hover:not(:disabled){ background:#E2B35A; color:#14120E; }
 .btn.acc-primary{
-  background:var(--acc); border-color:transparent; color:#0B0E14; font-weight:600;
+  background:var(--acc); border-color:transparent; color:var(--acc-fg, #0B0E14); font-weight:600;
   box-shadow:var(--inset-hi);
 }
 .btn.acc-primary:hover:not(:disabled){ filter:brightness(1.07); }
+.btn.lol-soft{
+  background:var(--lol-soft); border-color:var(--lol-bd); color:var(--lol-txt); font-weight:600;
+}
+.btn.lol-soft:hover:not(:disabled){ background:rgba(217,166,72,0.20); border-color:var(--lol); }
+.btn.steam-soft{
+  background:var(--steam-soft); border-color:var(--steam-bd); color:var(--steam-txt); font-weight:600;
+}
+.btn.steam-soft:hover:not(:disabled){ background:rgba(91,141,239,0.20); border-color:var(--steam); }
 .btn:disabled, .op-btn:disabled, .browse-btn:disabled{
   background:var(--surface-3); border-color:var(--border-subtle); color:var(--txt3);
   opacity:.55; cursor:default; pointer-events:none; box-shadow:none;
@@ -422,7 +443,7 @@ body.rail-dragging{ cursor:grabbing; }
   padding:8px 10px; display:flex; align-items:center; gap:9px; position:relative;
   transition:background .14s, border-color .14s;
 }
-.acct:hover{ border-color:var(--border-default); background:#1A1E26; }
+.acct:hover{ border-color:var(--border-default); background:var(--surface-2-hi); }
 .acct.cur{
   border-color:var(--steam-bd); background:color-mix(in srgb,var(--steam) 7%,var(--surface-2));
 }
@@ -467,12 +488,12 @@ body.rail-dragging{ cursor:grabbing; }
 #acctCards .acct{ overflow:hidden; }
 #acctCards .acct:focus-visible{ outline:2px solid var(--steam); outline-offset:-2px; }
 #acctCards .acct-actions{ max-width:0; opacity:0; transform:translateX(16px); pointer-events:none; transition:max-width .16s ease,opacity .12s ease,transform .16s ease; }
-#acctCards .acct:hover .acct-actions,#acctCards .acct:focus-within .acct-actions{ max-width:160px; opacity:1; transform:translateX(0); pointer-events:auto; }
+#acctCards .acct:hover .acct-actions,#acctCards .acct:focus-within .acct-actions,#acctCards .acct.pending .acct-actions{ max-width:160px; opacity:1; transform:translateX(0); pointer-events:auto; }
 #acctCards .acct-actions .op-btn{ flex:none; white-space:nowrap; }
 
-/* LOL 账号卡：明文可选 + 水平紧凑微按钮 + 填入滑入契约 */
+/* LOL 账号卡：明文可选 + 水平紧凑微按钮 + 覆盖浮层滑入（零重排不抖动） */
 #lolCards{ gap:6px; }
-#lolCards .lol-account{ flex:none; min-height:52px; gap:7px; padding:7px 9px; overflow:hidden; }
+#lolCards .lol-account{ flex:none; min-height:52px; gap:7px; padding:7px 9px; overflow:hidden; position:relative; }
 #lolCards .lol-account:focus-visible{ outline:2px solid var(--lol); outline-offset:-2px; }
 .lol-account .acct-info{ user-select:text; }
 .lol-credential{ display:flex; align-items:baseline; gap:6px; min-width:0; font:11.5px/1.45 var(--font-mono); }
@@ -480,16 +501,28 @@ body.rail-dragging{ cursor:grabbing; }
 .lol-credential:last-child .value{ font-size:11.5px; color:var(--txt2); }
 .lol-credential .label{ color:var(--txt3); flex:none; font:10px/1.6 var(--font-sans); }
 .lol-credential .value{ min-width:0; overflow-wrap:anywhere; white-space:pre-wrap; }
-#lolCards .lol-fill-action{ display:flex; flex:none; max-width:0; margin-left:-7px; opacity:0; transform:translateX(16px); pointer-events:none; transition:max-width .16s ease,margin-left .16s ease,opacity .12s ease,transform .16s ease; }
-#lolCards .lol-account:hover .lol-fill-action,#lolCards .lol-account:focus-within .lol-fill-action,#lolCards .lol-account.filling .lol-fill-action{ max-width:80px; margin-left:0; opacity:1; transform:translateX(0); pointer-events:auto; }
+#lolCards .lol-fill-action{
+  position:absolute; top:0; bottom:0; right:121px; z-index:2;
+  display:flex; align-items:center; padding:0 6px 0 22px;
+  background:linear-gradient(90deg, transparent 0%, var(--surface-2-hi) 20px, var(--surface-2-hi) 100%);
+  opacity:0; transform:translateX(16px); pointer-events:none;
+  transition:opacity .12s ease, transform .16s ease;
+}
+#lolCards .lol-account:hover .lol-fill-action,#lolCards .lol-account:focus-within .lol-fill-action,#lolCards .lol-account.filling .lol-fill-action{
+  opacity:1; transform:translateX(0); pointer-events:auto;
+}
 #lolCards .lol-fill{ min-width:48px; flex:none; white-space:nowrap; }
-.lol-account-actions{ display:flex; flex-direction:row; align-items:center; gap:4px; flex:none; }
+.lol-account-actions{ display:flex; flex-direction:row; align-items:center; gap:4px; flex:none; position:relative; z-index:3; }
 .lol-account-actions .btn{ padding:3px 7px; font-size:10.5px; line-height:1.4; border-radius:6px; height:24px; }
 .lol-account-actions .lol-copy-btn{ width:24px; padding:0; }
 .lol-account-actions .lol-copy-btn svg{ width:12px; height:12px; }
 .lol-account-actions .lol-del-btn:hover:not(:disabled){ color:var(--err); border-color:var(--err-bd); background:var(--err-soft); }
 
-@media(prefers-reduced-motion:reduce){ #acctCards .acct-actions,#lolCards .lol-fill-action{ transition:none; } }
+@media(prefers-reduced-motion:reduce){
+  #acctCards .acct-actions,#lolCards .lol-fill-action,.live-dot,.pbtn-lol.on::after,.page,.modal,.ticker .tk-txt.scroll,.update-btn svg,.spin-sm,.lol-tools-entry.is-running .run-dot{
+    animation:none !important; transition:none !important;
+  }
+}
 .op-btn{
   cursor:pointer; font-size:11px; padding:4px 9px; border-radius:6px;
   border:1px solid var(--border-default); background:var(--surface-3); color:var(--txt2);
@@ -586,6 +619,20 @@ body.rail-dragging{ cursor:grabbing; }
   background:var(--surface-3); color:var(--txt3); border-color:var(--border-subtle);
   opacity:.55; cursor:not-allowed; box-shadow:none;
 }
+.lt-exec-btn.is-empty:not(:disabled){ opacity:.62; }
+.lt-exec-btn.is-active-task:disabled{
+  opacity:.92; cursor:wait;
+  border-color:var(--lol-bd); color:var(--lol-txt); background:var(--lol-soft);
+}
+.lt-exec-btn.blue.is-active-task:disabled{
+  border-color:var(--be-bd); color:var(--be-txt); background:var(--be-soft);
+}
+.lt-exec-btn.orange.is-active-task:disabled{
+  border-color:var(--oe-bd); color:var(--oe-txt); background:var(--oe-soft);
+}
+.lt-exec-btn:focus-visible,.lt-back-btn:focus-visible,.lt-sort-btn:focus-visible,.lt-fchip:focus-visible,.lt-text-btn:focus-visible,.lt-stop-btn:focus-visible,.lt-dismiss-btn:focus-visible,.chip:focus-visible,.log-fail-toggle:focus-visible,.clear-logs:focus-visible,.update-btn:focus-visible,.seg button:focus-visible{
+  outline:2px solid var(--acc); outline-offset:-1px;
+}
 
 /* 三态连接提示条 */
 .lt-conn-warn{
@@ -614,7 +661,8 @@ body.rail-dragging{ cursor:grabbing; }
 .lt-head-right{ display:flex; align-items:center; gap:4px; flex:none; }
 .lt-text-btn{
   border:1px solid transparent; background:transparent; color:var(--txt3);
-  font-family:inherit; font-size:11px; padding:3px 7px; border-radius:6px; cursor:pointer;
+  display:inline-flex; align-items:center; justify-content:center; min-height:24px;
+  font-family:inherit; font-size:11px; padding:2px 7px; border-radius:6px; cursor:pointer;
   transition:color .14s, background .14s, border-color .14s; white-space:nowrap;
 }
 .lt-text-btn:hover:not(:disabled){ color:var(--txt); background:var(--surface-3); }
@@ -630,9 +678,10 @@ body.rail-dragging{ cursor:grabbing; }
   border-top:1px solid var(--border-subtle); border-bottom:1px solid var(--border-subtle);
 }
 .lt-strategy-row{ display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
-.lt-fill-inline{ display:inline-flex; align-items:center; gap:6px; min-width:0; }
+.lt-fill-inline{ display:inline-flex; align-items:center; gap:6px; min-width:0; min-height:24px; cursor:pointer; user-select:none; }
 .lt-fill-inline span{ font-size:11px; color:var(--txt2); white-space:nowrap; }
 .lt-fill-inline .toggle{ transform:scale(.82); transform-origin:center; }
+.lt-fill-inline.is-locked{ cursor:default; }
 .lt-budget-summary{
   font-size:11px; color:var(--txt2); font-variant-numeric:tabular-nums;
   display:flex; align-items:center; gap:6px; line-height:1.35;
@@ -757,8 +806,11 @@ body.lt-prio-dragging *{ cursor:grabbing !important; }
   overflow-x:auto; overflow-y:hidden; scrollbar-width:none;
 }
 .lt-filter-row::-webkit-scrollbar{ display:none; }
+.lt-scroll-fade-r{ -webkit-mask-image:linear-gradient(90deg,#000 0%,#000 calc(100% - 22px),transparent 100%); mask-image:linear-gradient(90deg,#000 0%,#000 calc(100% - 22px),transparent 100%); }
+.lt-scroll-fade-l{ -webkit-mask-image:linear-gradient(90deg,transparent 0%,#000 22px,#000 100%); mask-image:linear-gradient(90deg,transparent 0%,#000 22px,#000 100%); }
+.lt-scroll-fade-lr{ -webkit-mask-image:linear-gradient(90deg,transparent 0%,#000 22px,#000 calc(100% - 22px),transparent 100%); mask-image:linear-gradient(90deg,transparent 0%,#000 22px,#000 calc(100% - 22px),transparent 100%); }
 .lt-fchip{
-  flex:none; height:22px; padding:0 8px; border-radius:6px;
+  flex:none; height:24px; padding:0 8px; border-radius:6px;
   border:1px solid var(--border-subtle); background:var(--surface-2); color:var(--txt2);
   font-size:10.5px; font-family:inherit; cursor:pointer; white-space:nowrap;
   font-variant-numeric:tabular-nums;
@@ -825,7 +877,7 @@ body.lt-prio-dragging *{ cursor:grabbing !important; }
 }
 .lt-cand:hover{ background:var(--surface-2); border-color:var(--border-default); }
 .lt-cand:focus-visible{ outline:1.5px solid var(--lol); outline-offset:0; }
-.lt-cand.in-queue:hover{ background:rgba(240,86,98,.08); border-color:rgba(240,86,98,.28); }
+.lt-cand.in-queue:hover{ background:var(--err-soft); border-color:var(--err-bd); }
 .lt-ava-box{
   position:relative; display:block; width:54px; height:54px; flex:none;
   border-radius:6px; border:1.5px solid var(--border-default);
@@ -835,7 +887,7 @@ body.lt-prio-dragging *{ cursor:grabbing !important; }
 .lt-cand:hover .lt-ava-box{ border-color:var(--lol); }
 .lt-cand.in-queue .lt-ava-box{
   border-color:var(--ok);
-  box-shadow:0 0 0 1px rgba(62,207,142,.24);
+  box-shadow:0 0 0 1px var(--ok-bd);
 }
 .lt-cand.in-queue:hover .lt-ava-box,
 .lt-cand.in-queue:focus-visible .lt-ava-box{
@@ -895,7 +947,8 @@ body.lt-prio-dragging *{ cursor:grabbing !important; }
 .lt-cand:hover .lt-ava-name{ color:var(--txt); }
 .lt-cand.in-queue .lt-ava-name{ color:var(--ok); font-weight:500; }
 .lt-cand.in-queue:hover .lt-ava-name{ color:var(--err); }
-.lt-empty{ flex:1; display:flex; align-items:center; justify-content:center; font-size:11.5px; color:var(--txt3); text-align:center; padding:18px 10px; line-height:1.5; }
+.lt-empty{ flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; font-size:11.5px; color:var(--txt3); text-align:center; padding:18px 10px; line-height:1.5; }
+.lt-drawer-match{ font-size:10.5px; color:var(--txt3); font-family:var(--font-mono); font-variant-numeric:tabular-nums; }
 
 /* 底部双行实时战报 / 可关闭结果回执卡 */
 .lt-progress{
@@ -944,7 +997,7 @@ body.lt-prio-dragging *{ cursor:grabbing !important; }
 .lt-prog-failures summary{ cursor:pointer; display:inline-flex; align-items:center; gap:6px; color:var(--err); }
 .lt-prog-failures ul{ margin:4px 0 2px 14px; color:var(--txt2); line-height:1.5; max-height:76px; overflow-y:auto; }
 .lt-prog-log-link{
-  margin-left:8px; border:0; background:transparent; color:var(--acc); font:10.5px inherit; cursor:pointer; text-decoration:underline; padding:0;
+  margin-left:8px; border:0; background:transparent; color:var(--acc); font-family:inherit; font-size:10.5px; cursor:pointer; text-decoration:underline; padding:0;
 }
 .lt-prog-bar{ width:calc(100% + 20px); margin:2px -10px 0; height:2px; background:var(--surface-3); overflow:hidden; }
 .lt-prog-bar i{ display:block; height:100%; width:0%; background:var(--lol); transition:width .2s ease; }
@@ -959,7 +1012,7 @@ body.lt-prio-dragging *{ cursor:grabbing !important; }
 }
 .modal-mask.show{ display:flex; }
 .modal{
-  width:360px; max-height:calc(100% - 48px); background:var(--surface-2);
+  width:min(396px, calc(100% - 32px)); max-height:calc(100% - 48px); background:var(--surface-2);
   border:1px solid var(--border-strong); border-radius:12px;
   box-shadow:0 18px 48px rgba(0,0,0,0.62);
   display:flex; flex-direction:column; overflow:hidden; animation:pop .18s ease;
@@ -1016,12 +1069,13 @@ body.lt-prio-dragging *{ cursor:grabbing !important; }
 .component-license pre{ white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.5; margin-top:6px; }
 .component-footer{ flex:none; padding:12px 18px 14px; border-top:1px solid var(--border-subtle); background:var(--surface-1); }
 .component-status-head{ display:flex; align-items:center; justify-content:space-between; margin-bottom:7px; color:var(--txt3); font-size:10.5px; }
-.component-recheck{ border:0; padding:2px 0 2px 8px; color:var(--txt2); background:transparent; font:inherit; cursor:pointer; }
+.component-recheck{ border:0; padding:4px 4px 4px 8px; min-height:24px; color:var(--txt2); background:transparent; font:inherit; cursor:pointer; display:inline-flex; align-items:center; gap:4px; border-radius:5px; }
 .component-recheck:hover{ color:var(--acc); }
 .component-recheck:disabled{ opacity:.45; cursor:default; }
+.component-recheck.checking .recheck-ico{ display:inline-block; animation:spin .9s linear infinite; }
 .component-actions{ display:flex; justify-content:flex-end; gap:8px; margin-top:10px; }
 .component-actions .btn{ min-width:72px; height:32px; }
-.component-actions .primary{ min-width:124px; }
+.component-actions .acc-primary,.component-actions .primary{ min-width:124px; }
 
 /* ---- 备份弹窗（自适应高度，杜绝截断） ---- */
 .ap-head .backup-entry{ margin-left:auto; display:inline-flex; align-items:center; gap:4px; font-family:inherit; }
@@ -1036,14 +1090,15 @@ body.lt-prio-dragging *{ cursor:grabbing !important; }
 .backup-intro{ padding:0 16px 10px; font-size:10.5px; line-height:1.55; color:var(--txt3); flex:none; }
 #backupSettingsSummary{ overflow-wrap:anywhere; }
 .backup-game-head{ display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 12px 0; font-size:12px; font-weight:600; color:var(--txt); }
-.backup-game-head label{ display:flex; align-items:center; gap:7px; color:var(--txt3); font-size:10.5px; font-weight:400; }
+.backup-game-head label{ display:flex; align-items:center; gap:7px; color:var(--txt3); font-size:10.5px; font-weight:400; cursor:pointer; min-height:24px; }
+.backup-game-head .toggle{ min-height:20px; }
 .shared-backup-note{ margin:0 0 8px; font-size:10.5px; line-height:1.55; color:var(--warn); }
 #sharedBackupMask .backup-modal{ height:auto; }
 .backup-destination{ flex:none; }
 .backup-destination .f-actions{ padding:0 12px 10px; justify-content:space-between; align-items:center; }
 .backup-destination .backup-feedback{ margin:0 12px 8px; }
 .backup-connection-link{ display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:10.5px; color:var(--txt3); padding:0 2px; }
-.backup-connection-link .mini-link{ border:0; background:transparent; padding:0; color:var(--acc); }
+.backup-connection-link .mini-link{ border:0; background:transparent; padding:4px 2px; min-height:24px; color:var(--acc); }
 .backup-connection-link .mini-link:hover{ background:transparent; text-decoration:underline; }
 #sharedBackupMask .modal-body > *{ flex:none; }
 .backup-modal .modal-body{ flex:1 1 auto; min-height:0; padding-bottom:10px; }
@@ -1061,7 +1116,7 @@ body.lt-prio-dragging *{ cursor:grabbing !important; }
 .backup-test-light{ width:8px; height:8px; border-radius:50%; background:var(--txt3); opacity:.5; flex:none; }
 .backup-test-light[data-state="passed"]{ background:var(--ok); opacity:1; }
 .backup-test-light[data-state="failed"]{ background:var(--err); opacity:1; }
-.backup-test-light[data-state="testing"]{ background:var(--steam); opacity:1; }
+.backup-test-light[data-state="testing"]{ background:var(--acc); opacity:1; }
 .backup-test-result{ font-size:10.5px; color:var(--txt3); }
 .backup-test-result[data-state="passed"]{ color:var(--ok); }
 .backup-test-result[data-state="failed"]{ color:var(--err); }
@@ -1206,10 +1261,17 @@ body.preview.backup-review .window{ flex-shrink:0; }
   font-size:10.5px; color:var(--txt2); margin-top:4px; line-height:1.5; word-break:normal; overflow-wrap:break-word;
   display:flex; align-items:flex-start; justify-content:space-between; gap:8px;
 }
-.e-desc.copyable{ cursor:pointer; border-radius:4px; padding:2px 4px; margin:3px -4px -2px; }
+.e-desc.copyable{ cursor:pointer; border-radius:4px; padding:2px 4px; margin:3px -4px -2px; outline:none; }
 .e-desc.copyable:hover{ background:var(--surface-3); color:var(--txt); }
-.e-copy-hint{ flex:none; font-size:10px; color:var(--txt3); }
-.logs-empty{ padding:44px 0 18px; text-align:center; font-size:11.5px; color:var(--txt3); }
+.e-desc.copyable:focus-visible{ outline:1.5px solid var(--acc); outline-offset:-1px; }
+.e-desc-text{ flex:1; min-width:0; }
+.e-desc-text.clamped{ display:-webkit-box; -webkit-line-clamp:4; -webkit-box-orient:vertical; overflow:hidden; }
+.e-desc-ops{ flex:none; display:flex; flex-direction:column; align-items:flex-end; gap:2px; }
+.e-expand-btn{ border:0; background:transparent; color:var(--acc); font-family:inherit; font-size:10px; line-height:1.4; font-weight:500; cursor:pointer; padding:1px 2px; align-self:flex-start; }
+.e-expand-btn:hover{ text-decoration:underline; }
+.e-copy-hint{ flex:none; font-size:10px; color:var(--txt3); align-self:flex-start; padding-top:1px; }
+.logs-empty{ padding:44px 0 18px; text-align:center; font-size:11.5px; color:var(--txt3); display:flex; flex-direction:column; align-items:center; gap:6px; }
+.pathbar .v.invalid,.path-val.invalid{ color:var(--err); }
 
 /* ---- 关于页（零荧光渐变，margin:auto 0 彻底杜绝顶部裁切） ---- */
 #page-about{ padding:14px 16px 12px; }
@@ -1295,7 +1357,7 @@ body.preview.backup-review .window{ flex-shrink:0; }
 .ticker .tk-clip{ flex:1; min-width:0; height:100%; overflow:hidden; display:flex; align-items:center; }
 .ticker .tk-txt{ display:inline-block; white-space:nowrap; font-size:10.5px; line-height:1; color:var(--txt2); transition:opacity .5s; }
 .ticker.fade .tk-txt{ opacity:0; }
-.ticker.err .tk-txt{ color:#F29BA2; }
+.ticker.err .tk-txt{ color:var(--err-txt); }
 .ticker .tk-txt.scroll{ animation:tk-scroll linear infinite; }
 @keyframes tk-scroll{ from{ transform:translateX(var(--tk-from,100%)); } to{ transform:translateX(-100%); } }
 </style>
@@ -1437,7 +1499,7 @@ body.preview.backup-review .window{ flex-shrink:0; }
         <!-- 全高选人抽屉：紧凑正方形头像网格 + 下方小字名 + 横向已选小头像条 -->
         <div class="lt-drawer" id="ltPickerDrawer" hidden>
           <div class="lt-drawer-head">
-            <span class="lt-drawer-title">添加英雄 <span class="lt-stat-pill" id="ltDrawerCount">队列 0</span></span>
+            <span class="lt-drawer-title">添加英雄 <span class="lt-stat-pill" id="ltDrawerCount">队列 0</span> <span class="lt-drawer-match" id="ltDrawerMatch"></span></span>
             <button type="button" class="lt-exec-btn gold-outline" id="ltClosePicker">完成返回</button>
           </div>
           <div class="lt-drawer-toolbar">
@@ -1485,8 +1547,8 @@ body.preview.backup-review .window{ flex-shrink:0; }
             <button type="button" class="mini-link backup-entry" id="openBackup" aria-label="账号备份：未开启"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18H5a4 4 0 0 1-.5-8A7 7 0 0 1 18 8a5 5 0 0 1 1 10h-2M12 20V11m-3 3 3-3 3 3"/></svg>账号备份<svg id="backupIndicator" class="backup-indicator" data-state="disabled" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12h8"/></svg></button>
           </div>
           <div class="add-row">
-            <input type="text" id="fUser" placeholder="账号" autocomplete="off" spellcheck="false">
-            <input type="text" id="fPass" placeholder="密码" autocomplete="off" spellcheck="false">
+            <input type="text" id="fUser" placeholder="账号" aria-label="Steam 账号" autocomplete="off" spellcheck="false">
+            <input type="text" id="fPass" placeholder="密码" aria-label="Steam 密码" autocomplete="off" spellcheck="false">
             <button class="btn" type="button" id="recognizeLogin" hidden disabled>识别</button>
             <button class="btn primary" type="button" id="doLogin">登录</button>
           </div>
@@ -1510,9 +1572,9 @@ body.preview.backup-review .window{ flex-shrink:0; }
             </div>
             <div class="row">
               <div class="info"><div class="name">点击关闭按钮时</div></div>
-              <div class="seg" id="segClose">
-                <button type="button" data-v="tray">最小化到托盘</button>
-                <button type="button" data-v="exit">退出程序</button>
+              <div class="seg" id="segClose" role="radiogroup" aria-label="点击关闭按钮时的行为">
+                <button type="button" data-v="tray" aria-pressed="false">最小化到托盘</button>
+                <button type="button" data-v="exit" aria-pressed="false">退出程序</button>
               </div>
             </div>
           </div>
@@ -1555,12 +1617,12 @@ body.preview.backup-review .window{ flex-shrink:0; }
 
       <!-- ================ 覆盖日志 ================ -->
       <section class="page" id="page-logs">
-        <div class="page-head"><h1>覆盖日志</h1><button type="button" class="clear-logs" id="clearLogs" aria-label="清除全部日志"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg><span>清除日志</span></button></div>
+        <div class="page-head"><h1>操作日志</h1><button type="button" class="clear-logs" id="clearLogs" aria-label="清除全部日志"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg><span id="clearLogsLabel">清除日志</span></button></div>
         <div class="chips" id="chips">
-          <button type="button" class="chip on" data-f="all">全部</button>
-          <button type="button" class="chip" data-f="lol">LOL 守护</button>
-          <button type="button" class="chip" data-f="steam">Steam 覆盖</button>
-          <button type="button" class="chip" data-f="acct">账号切换</button>
+          <button type="button" class="chip on" data-f="all" aria-pressed="true">全部</button>
+          <button type="button" class="chip" data-f="lol" aria-pressed="false">LOL 操作</button>
+          <button type="button" class="chip" data-f="steam" aria-pressed="false">Steam 覆盖</button>
+          <button type="button" class="chip" data-f="acct" aria-pressed="false">账号切换</button>
         </div>
         <div class="log-tools">
           <div class="log-search-wrap">
@@ -1593,7 +1655,7 @@ body.preview.backup-review .window{ flex-shrink:0; }
             <div class="env-row"><span class="k">WebView2 运行时</span><span class="v">界面引擎</span><span class="st ok"><span class="dot"></span>已就绪</span></div>
             <div class="env-row"><span class="k">WeGame 填入组件</span><span class="v">安装包已内置</span><button type="button" class="mini-link" id="openWeGameComponent">查看 / 安装</button></div>
             <div class="env-row"><span class="k">数据目录</span><span class="v">.\Data（便携模式）</span><span class="st acc"><span class="dot"></span>exe 同级</span></div>
-            <div class="env-row"><span class="k">配置包</span><span class="v">编译期内嵌 · LOL 5 个 + Steam 2 个</span></div>
+            <div class="env-row"><span class="k">配置包</span><span class="v" title="编译期内嵌 · LOL 5 个 + Steam 2 个">编译期内嵌 · LOL 5 个 + Steam 2 个</span></div>
           </div>
           <div class="copy">© 2026 GameReady · 配置在本机处理；开启备份后同步至配置的 NAS</div>
         </div>
@@ -1604,25 +1666,25 @@ body.preview.backup-review .window{ flex-shrink:0; }
   <!-- ================ 路径修改模态 ================ -->
   <div class="modal-mask" id="pathMask">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="pathModalTitle">
-      <div class="modal-head" data-tauri-drag-region><h2 id="pathModalTitle" data-tauri-drag-region>游戏安装路径</h2><button type="button" class="x" id="closePath" aria-label="关闭路径设置">✕</button></div>
+      <div class="modal-head"><h2 id="pathModalTitle">游戏安装路径</h2><button type="button" class="x" id="closePath" aria-label="关闭路径设置">✕</button></div>
       <div class="modal-body">
         <div class="f-row"><label for="mLolPath">英雄联盟（Game\CONFIG + LeagueClient\Config）</label>
           <div class="f-input-row">
-            <input type="text" id="mLolPath" placeholder="D:\WeGameApps\英雄联盟">
+            <input type="text" id="mLolPath" placeholder="D:\WeGameApps\英雄联盟" autocomplete="off" spellcheck="false">
             <button type="button" class="browse-btn" id="browseLolBtn" onclick="browse('mLolPath')">浏览…</button>
           </div>
         </div>
         <div class="f-row"><label for="mSteamPath">Steam（配置覆盖 + 账号切换）</label>
           <div class="f-input-row">
-            <input type="text" id="mSteamPath" placeholder="C:\Program Files (x86)\Steam">
+            <input type="text" id="mSteamPath" placeholder="C:\Program Files (x86)\Steam" autocomplete="off" spellcheck="false">
             <button type="button" class="browse-btn" id="browseSteamBtn" onclick="browse('mSteamPath')">浏览…</button>
           </div>
         </div>
         <div class="f-actions" style="justify-content:space-between">
-          <button type="button" class="btn" id="reDetectPath">校验并保存</button>
+          <button type="button" class="btn" id="reDetectPath">校验路径</button>
           <span style="display:flex;gap:8px">
             <button type="button" class="btn" id="cancelPath">取消</button>
-            <button type="button" class="btn primary" id="savePath">保存</button>
+            <button type="button" class="btn acc-primary" id="savePath">保存</button>
           </span>
         </div>
         <div class="f-note" id="pathNote">保存时校验路径有效性（存在 LeagueClient.exe / steam.exe），检测不到将标红提示</div>
@@ -1632,7 +1694,7 @@ body.preview.backup-review .window{ flex-shrink:0; }
   <!-- Steam 账号备份队列 -->
   <div class="modal-mask" id="backupMask">
     <div class="modal backup-modal" role="dialog" aria-modal="true" aria-labelledby="backupTitle" aria-describedby="backupIntro">
-      <div class="modal-head" data-tauri-drag-region><h2 id="backupTitle" data-tauri-drag-region>Steam 账号备份</h2><button type="button" class="x" id="closeBackup" aria-label="关闭账号备份">✕</button></div>
+      <div class="modal-head"><h2 id="backupTitle">Steam 账号备份</h2><button type="button" class="x" id="closeBackup" aria-label="关闭账号备份">✕</button></div>
       <div class="backup-intro" id="backupIntro">登录成功后自动备份，也可手动同步已保存密码；同账号保留最新密码。</div>
       <div class="modal-body">
         <div class="shared-backup-note" id="backupTargetMigration" hidden></div>
@@ -1658,7 +1720,7 @@ body.preview.backup-review .window{ flex-shrink:0; }
   <!-- LOL 账号备份队列 -->
   <div class="modal-mask" id="lolBackupMask">
     <div class="modal backup-modal" role="dialog" aria-modal="true" aria-labelledby="lolBackupTitle" aria-describedby="lolBackupIntro">
-      <div class="modal-head" data-tauri-drag-region><h2 id="lolBackupTitle" data-tauri-drag-region>LOL 账号备份</h2><button type="button" class="x" id="closeLolBackup" aria-label="关闭账号备份">✕</button></div>
+      <div class="modal-head"><h2 id="lolBackupTitle">LOL 账号备份</h2><button type="button" class="x" id="closeLolBackup" aria-label="关闭账号备份">✕</button></div>
       <div class="backup-intro" id="lolBackupIntro">保存账号后可自动备份，也可手动同步；同账号保留最新密码。</div>
       <div class="modal-body">
         <div class="shared-backup-note" id="lolBackupTargetMigration" hidden></div>
@@ -1684,7 +1746,7 @@ body.preview.backup-review .window{ flex-shrink:0; }
   <!-- 公共 SFTP 连接 -->
   <div class="modal-mask" id="sharedBackupMask">
     <div class="modal backup-modal" role="dialog" aria-modal="true" aria-labelledby="sharedBackupTitle" aria-describedby="sharedBackupIntro">
-      <div class="modal-head" data-tauri-drag-region><h2 id="sharedBackupTitle" data-tauri-drag-region>公共 SFTP 连接</h2><button type="button" class="x" id="closeBackupSettings" aria-label="关闭备份设置">✕</button></div>
+      <div class="modal-head"><h2 id="sharedBackupTitle">公共 SFTP 连接</h2><button type="button" class="x" id="closeBackupSettings" aria-label="关闭备份设置">✕</button></div>
       <div class="backup-intro" id="sharedBackupIntro">只配置一次，供 Steam 与 LOL 账号备份共用。</div>
       <div class="modal-body">
         <div class="shared-backup-note" id="sharedBackupMigration" hidden></div>
@@ -1712,14 +1774,14 @@ body.preview.backup-review .window{ flex-shrink:0; }
   <!-- WeGame 填入组件 -->
   <div class="modal-mask" id="wegameComponentMask">
     <div class="modal component-modal" role="dialog" aria-modal="true" aria-labelledby="wegameComponentTitle" aria-describedby="wegameComponentIntro">
-      <div class="modal-head" data-tauri-drag-region><h2 id="wegameComponentTitle" data-tauri-drag-region>WeGame 填入组件</h2><button type="button" class="x" id="closeWeGameComponent" aria-label="关闭填入组件">✕</button></div>
+      <div class="modal-head"><h2 id="wegameComponentTitle">WeGame 填入组件</h2><button type="button" class="x" id="closeWeGameComponent" aria-label="关闭填入组件">✕</button></div>
       <div class="modal-body">
         <p class="component-intro" id="wegameComponentIntro">完成一次安装，即可快速填入 WeGame 账号密码。<br>安装包已内置，无需另行下载。</p>
         <div class="component-package">
           <div class="component-package-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 15h10"/></svg></div>
           <div><strong>FakerInput 虚拟键盘驱动</strong><div class="component-package-meta">0.1.1 · Windows x64 · 约 1 MB</div></div>
         </div>
-        <div class="backup-note">每台电脑只需安装一次。安装时请确认 Windows 的管理员权限与驱动提示。</div>
+        <div class="backup-note">每台电脑只需安装一次，安装时请在系统弹窗中允许权限。</div>
         <div class="component-links">
           <a id="wegameComponentDownload" href="https://github.com/Ryochan7/FakerInput/releases/download/v0.1.1/FakerInput_Setup_0.1.1_x64.msi" target="_blank" rel="noopener noreferrer">官方下载（备用）</a>
           <a id="wegameComponentSource" href="https://github.com/Ryochan7/FakerInput" target="_blank" rel="noopener noreferrer">官方项目</a>
@@ -1728,14 +1790,14 @@ body.preview.backup-review .window{ flex-shrink:0; }
         <details class="component-license"><summary>开源许可（MIT）</summary><pre id="wegameComponentLicense"></pre></details>
       </div>
       <div class="component-footer">
-        <div class="component-status-head"><span>组件状态</span><button type="button" class="component-recheck" id="checkWeGameComponent">↻ 重新检测</button></div>
+        <div class="component-status-head"><span>组件状态</span><button type="button" class="component-recheck" id="checkWeGameComponent"><span class="recheck-ico" aria-hidden="true">↻</span><span>重新检测</span></button></div>
         <div class="backup-feedback" id="wegameComponentStatus" role="status" aria-live="polite" aria-atomic="true" tabindex="-1"></div>
         <div class="component-actions"><button type="button" class="btn" id="dismissWeGameComponent">稍后</button><button type="button" class="btn acc-primary" id="installWeGameComponent" disabled>安装内置组件</button></div>
       </div>
     </div>
   </div>
   <!-- 底部播报栏（严格保持 ticker / ticker ok / ticker err 类名契约） -->
-  <div class="ticker" id="ticker"><span class="tk-dot"></span><div class="tk-clip"><span class="tk-txt" id="tkTxt">GameReady 就绪</span></div></div>
+  <div class="ticker" id="ticker" role="status" aria-live="polite"><span class="tk-dot"></span><div class="tk-clip"><span class="tk-txt" id="tkTxt">GameReady 就绪</span></div></div>
 </div>
 <div class="account-menu" id="accountMenu" role="menu" aria-label="账号操作" hidden>
   <button type="button" role="menuitem" data-copy="account">复制账号</button>
@@ -1790,6 +1852,10 @@ const STAR_SVG_ON = '<svg viewBox="0 0 24 24" fill="currentColor" stroke="curren
 const STAR_SVG_OFF = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.8l2.84 5.76 6.36.92-4.6 4.48 1.09 6.33L12 17.3l-5.69 2.99 1.09-6.33-4.6-4.48 6.36-.92z"/></svg>';
 const COPY_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
 function anyModalOpen(){ return !!document.querySelector('.modal-mask.show'); }
+function syncModalInert(){
+  const main = document.querySelector('.main');
+  if(main) main.inert = anyModalOpen();
+}
 function trapModalTab(mask, e){
   const nodes = [...mask.querySelectorAll('button:not([disabled]),input:not([disabled]),a:not([aria-disabled="true"]),summary,[tabindex="0"]')]
     .filter(n => n.tabIndex >= 0 && n.getClientRects().length);
@@ -1810,7 +1876,7 @@ async function copyTextToClipboard(value){
 
 /* ---------- 底部播报栏（单条替换式；严格保持 ticker / ticker ok / ticker err） ---------- */
 let toastTimer = null, tickerMeasureRaf = 0;
-function measureTickerScroll(){
+function measureTickerScroll(onMeasured){
   const txt = $('tkTxt'); if(!txt || !txt.textContent) return;
   if(tickerMeasureRaf) cancelAnimationFrame(tickerMeasureRaf);
   txt.classList.remove('scroll');
@@ -1819,9 +1885,15 @@ function measureTickerScroll(){
     const clip = txt.parentElement;
     if(!clip) return;
     if(txt.scrollWidth - clip.clientWidth > 4){
+      const durSec = (clip.clientWidth + txt.scrollWidth) / 42;
       txt.style.setProperty('--tk-from', clip.clientWidth + 'px');
-      txt.style.animationDuration = ((clip.clientWidth + txt.scrollWidth) / 42).toFixed(2) + 's';
+      txt.style.animationDuration = durSec.toFixed(2) + 's';
       txt.classList.add('scroll');
+      if(typeof onMeasured === 'function') onMeasured(durSec);
+    } else {
+      txt.style.removeProperty('--tk-from');
+      txt.style.animationDuration = '';
+      if(typeof onMeasured === 'function') onMeasured(0);
     }
   });
 }
@@ -1831,15 +1903,24 @@ function toast(msg, type, sticky){
   bar.className = 'ticker' + (type ? ' ' + type : '');
   const txt = $('tkTxt');
   txt.textContent = msg;
-  measureTickerScroll();
-  if(!sticky){ toastTimer = setTimeout(()=>bar.classList.add('fade'), 5000); }
+  if(!sticky){
+    toastTimer = setTimeout(()=>bar.classList.add('fade'), 5000);
+    measureTickerScroll(durSec=>{
+      if(!durSec || !toastTimer) return;
+      clearTimeout(toastTimer);
+      const waitMs = Math.max(5000, Math.min(18000, Math.round(durSec * 1000) + 1200));
+      toastTimer = setTimeout(()=>bar.classList.add('fade'), waitMs);
+    });
+  } else {
+    measureTickerScroll();
+  }
 }
 /* 过程消息实时刷新 */
 let progTimer = null, progSec = 0;
 function progStart(labelFn){ progStop(); progSec = 0; progTimer = setInterval(()=>{ progSec += 2; toast(labelFn(progSec), null, true); }, 2000); }
 function progStop(){ if(progTimer){ clearInterval(progTimer); progTimer = null; } }
 /* 窗口尺寸变化后仅重测超宽滚动，绝不复活已渐隐 toast 或破坏 sticky 状态 */
-window.addEventListener('resize', measureTickerScroll);
+window.addEventListener('resize', ()=>measureTickerScroll());
 
 /* ---------- 全局状态 ---------- */
 const state = {
@@ -1873,11 +1954,20 @@ function render(){
   if(typeof closeAccountMenu === 'function') closeAccountMenu();
   if(typeof closeLolCopyMenu === 'function') closeLolCopyMenu();
   document.querySelectorAll('.page').forEach(s=>s.classList.toggle('show', s.id==='page-'+p));
-  $('nav-lol').classList.toggle('active', p==='lol' || p==='lol-tools');
-  $('nav-steam').classList.toggle('active', p==='steam');
-  $('nav-logs').classList.toggle('active', p==='logs');
-  $('nav-settings').classList.toggle('active', p==='settings');
-  $('nav-about').classList.toggle('active', p==='about');
+  const navActive = {
+    'nav-lol': p==='lol' || p==='lol-tools',
+    'nav-steam': p==='steam',
+    'nav-logs': p==='logs',
+    'nav-settings': p==='settings',
+    'nav-about': p==='about',
+  };
+  Object.entries(navActive).forEach(([id, active])=>{
+    const node = $(id);
+    if(!node) return;
+    node.classList.toggle('active', active);
+    if(active) node.setAttribute('aria-current', 'page');
+    else node.removeAttribute('aria-current');
+  });
   if(p==='logs') ensureLogs();
   if(p==='steam') refreshAccounts();
   if(p==='lol') refreshLolAccounts();
@@ -1893,7 +1983,7 @@ function render(){
 (function(){
   const rail = document.querySelector('.rail'); if(!rail) return;
   const LONGPRESS_MS = 400, CANCEL_PX = 8, ORDER_KEY = 'gr_nav_order';
-  let holdTimer = null, item = null, slot = null, ghosting = false, sx = 0, sy = 0, sw = 0, sh = 0, eatClick = false;
+  let holdTimer = null, item = null, slot = null, ghosting = false, sx = 0, sy = 0, lastX = 0, lastY = 0, sw = 0, sh = 0, eatClick = false;
 
   /* 启动时恢复上次的排序（序列含分隔线占位，完整重建） */
   try{
@@ -1911,16 +2001,17 @@ function render(){
     const t = e.target.closest('.game,.tool');
     if(!t || !rail.contains(t)) return;
     e.preventDefault();                     // 防选中/原生拖拽（不影响 click 导航）
-    item = t; ghosting = false; sx = e.clientX; sy = e.clientY;
+    item = t; ghosting = false; sx = e.clientX; sy = e.clientY; lastX = e.clientX; lastY = e.clientY;
     clearTimeout(holdTimer);
-    holdTimer = setTimeout(() => beginGhost(e), LONGPRESS_MS);
+    holdTimer = setTimeout(() => beginGhost(), LONGPRESS_MS);
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
     window.addEventListener('blur', onUp);
   });
 
-  function beginGhost(e){
+  function beginGhost(){
+    if(!item) return;
     const r = item.getBoundingClientRect();
     sw = r.width; sh = r.height;
     ghosting = true;
@@ -1934,10 +2025,11 @@ function render(){
     item.classList.add('drag-ghost');
     item.style.width = sw + 'px';           // fixed 脱离 flex 流，锁原宽防塌陷
     document.body.classList.add('rail-dragging');
-    track(e.clientX, e.clientY);
+    track(lastX, lastY);
   }
 
   function onMove(e){
+    lastX = e.clientX; lastY = e.clientY;
     if(!ghosting){
       if(Math.hypot(e.clientX - sx, e.clientY - sy) > CANCEL_PX) clearTimeout(holdTimer);   // 提前移走：取消长按，抬手即普通点击
       return;
@@ -1992,6 +2084,7 @@ function render(){
     document.body.classList.remove('rail-dragging');
     try{ localStorage.setItem(ORDER_KEY, JSON.stringify([...rail.children].map(c => c.id).filter(Boolean))); }catch(_){}
     eatClick = true;                        // 吞掉落点处的 click，防止拖完误跳页
+    setTimeout(()=>{ eatClick = false; }, 0);
     item = null; ghosting = false;
   }
 
@@ -2031,10 +2124,21 @@ function applyStatus(st){
     state.settings.lol_root = st.lol_root || null;
     state.settings.steam_root = st.steam_root || null;
   }
-  $('lolPathVal').textContent = st.lol_root || '未配置';
-  $('steamPathVal').textContent = st.steam_root || '未配置';
-  $('setLolVal').textContent = st.lol_root || '未配置';
-  $('setSteamVal').textContent = st.steam_root || '未配置';
+  const lolPath = st.lol_root || '', steamPath = st.steam_root || '';
+  const lolValid = !(st.paths_valid && st.paths_valid.lol === false && lolPath);
+  const steamValid = !(st.paths_valid && st.paths_valid.steam === false && steamPath);
+  $('lolPathVal').textContent = lolPath || '未配置';
+  $('steamPathVal').textContent = steamPath || '未配置';
+  $('setLolVal').textContent = lolPath || '未配置';
+  $('setSteamVal').textContent = steamPath || '未配置';
+  $('lolPathVal').title = lolPath || '点击配置英雄联盟路径';
+  $('steamPathVal').title = steamPath || '点击配置 Steam 路径';
+  $('setLolVal').title = lolPath || '点击配置英雄联盟路径';
+  $('setSteamVal').title = steamPath || '点击配置 Steam 路径';
+  $('lolPathVal').classList.toggle('invalid', !lolValid);
+  $('setLolVal').classList.toggle('invalid', !lolValid);
+  $('steamPathVal').classList.toggle('invalid', !steamValid);
+  $('setSteamVal').classList.toggle('invalid', !steamValid);
   setGuardUI(!!st.lol_guard_on);
   setLolClientRunning(!!st.lol_client_running);
   setDot($('steamDot'), !!st.steam_running);
@@ -2061,8 +2165,10 @@ let lastSavedSettings = null;
 function applyAccent(hex){
   if(!/^#[0-9a-fA-F]{6}$/.test(hex)) return;
   const r=parseInt(hex.slice(1,3),16), g=parseInt(hex.slice(3,5),16), b=parseInt(hex.slice(5,7),16);
+  const lum = (0.2126*r + 0.7152*g + 0.0722*b) / 255;
   document.documentElement.style.setProperty('--acc', hex);
   document.documentElement.style.setProperty('--acc-rgb', r+','+g+','+b);
+  document.documentElement.style.setProperty('--acc-fg', lum > 0.54 ? '#0B0E14' : '#FFFFFF');
 }
 function applySettings(s, isRollback=false){
   if(!s) return;
@@ -2072,10 +2178,18 @@ function applySettings(s, isRollback=false){
   $('tgAutostart').setAttribute('aria-checked', String(!!s.autostart));
   $('tgStartMinimized').classList.toggle('on', !!s.start_minimized);
   $('tgStartMinimized').setAttribute('aria-checked', String(!!s.start_minimized));
-  document.querySelectorAll('#segClose button').forEach(b=>b.classList.toggle('on', b.dataset.v===s.close_behavior));
+  document.querySelectorAll('#segClose button').forEach(b=>{
+    const on = b.dataset.v===s.close_behavior;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', String(on));
+  });
   const accent = (typeof s.accent === 'string' && /^#[0-9a-fA-F]{6}$/.test(s.accent)) ? s.accent : DEFAULT_ACCENT;
   applyAccent(accent);
-  document.querySelectorAll('#swatches .sw').forEach(w=>w.classList.toggle('on', (w.dataset.c||'').toLowerCase()===accent.toLowerCase()));
+  document.querySelectorAll('#swatches .sw').forEach(w=>{
+    const on = (w.dataset.c||'').toLowerCase()===accent.toLowerCase();
+    w.classList.toggle('on', on);
+    w.setAttribute('aria-pressed', String(on));
+  });
   if(typeof s.global_cover_on === 'boolean') state.globalOn = s.global_cover_on;
   $('globalToggle').classList.toggle('on', state.globalOn);
   $('globalToggle').setAttribute('aria-checked', String(state.globalOn));
@@ -2087,6 +2201,7 @@ let lolBusy = false;
 function setGuardUI(on){
   state.guardOn = on;
   lolBtn.classList.toggle('on', on);
+  lolBtn.setAttribute('aria-pressed', String(!!on));
   lolStats.style.display = on ? 'flex' : 'none';
   if(on){
     lolHint.classList.add('lol-on'); lolHint.textContent = '守护运行中 · 再次点击关闭';
@@ -2100,18 +2215,19 @@ lolBtn.addEventListener('click', async ()=>{
   if(lolBusy) return;
   if(!hasTauri){ toast(NO_TAURI_MSG, 'err'); return; }
   lolBusy = true;
+  lolBtn.disabled = true;
   try{
     if(!state.guardOn){
+      $('cnt').textContent='0'; $('dur').textContent='00:00:00';
       await invoke('start');                 // guard::start，幂等：已在跑则 Ok
       setGuardUI(true);
-      $('cnt').textContent='0'; $('dur').textContent='00:00:00';
     }else{
       const sum = await invoke('stop');      // guard::stop → GuardSummary{count, elapsed_ms}
       setGuardUI(false);
       if(sum) toast('守护结束 · 累计覆盖 '+Number(sum.count||0).toLocaleString('en-US')+' 次 · 时长 '+fmtHuman(Number(sum.elapsed_ms||0)), 'ok');
     }
   }catch(e){ toast(errText(e), 'err'); }
-  lolBusy = false;
+  finally{ lolBusy = false; lolBtn.disabled = false; }
 });
 
 /* ---------- Steam 一键覆盖：invoke('steam_cover', {includeGlobal}) ---------- */
@@ -2159,7 +2275,7 @@ coverBtn.addEventListener('click', async ()=>{
   clearCoverTimers();
   coverBusy = true;
   beginSteamOperation('正在应用 Steam 配置…', state.currentSid64);
-  coverBtn.classList.remove('hot','done');
+  coverBtn.classList.remove('done');
   coverBtn.classList.add('running');
   coverBtn.style.setProperty('--p', '10');
   coverT.textContent = '覆盖中…';
@@ -2179,6 +2295,10 @@ coverBtn.addEventListener('click', async ()=>{
     coverBtn.classList.remove('running'); coverBtn.classList.add('done'); coverT.textContent = '覆盖完成';
     coverBtn.style.setProperty('--p', '100');
     setCoverBadge('完成', 'on');
+    coverBadgeTimer = setTimeout(()=>{
+      coverBadgeTimer = null;
+      if(!coverBusy) setCoverBadge('就绪中');
+    }, 3000);
     coverDoneTimer = setTimeout(()=>{
       coverDoneTimer = null;
       if(!coverBusy){ coverBtn.classList.remove('done'); coverT.textContent = '一键覆盖'; }
@@ -2302,7 +2422,7 @@ async function refreshAccounts(silent=false){
   }
 }
 function refreshVisibleAccounts(){
-  if(hasTauri && curPage()==='steam' && document.visibilityState==='visible') refreshAccounts(true);
+  if(hasTauri && curPage()==='steam' && !document.hidden && document.visibilityState==='visible') refreshAccounts(true);
 }
 window.addEventListener('focus',refreshVisibleAccounts);
 document.addEventListener('visibilitychange',refreshVisibleAccounts);
@@ -2327,9 +2447,10 @@ function accountCard(a, cur){
   const isCur = a === cur;
   const target = accountOperationTarget(a), busy = steamBusy();
   const loggingIn = accountLoginPending(a);
-  const card = el('div', 'acct'+(isCur?' cur':''));
+  const card = el('div', 'acct'+(isCur?' cur':'')+(loggingIn || (target && busy)?' pending':''));
   card.dataset.sid = String(a.steam_id64);
   card.dataset.account = accountKey(a);
+  card.title = '右键可复制账号或密码';
   card.tabIndex = 0;
   const favorite = el('button','acct-favorite'+(a.favorite?' on':''));
   favorite.type='button';
@@ -2342,7 +2463,9 @@ function accountCard(a, cur){
   const info = el('div','acct-info');
   const nm = el('div','acct-name');
   nm.appendChild(el('span', null, a.persona_name || a.account_name || ''));
-  nm.appendChild(el('span', 'an', '('+(a.account_name||'')+')'));
+  if(a.persona_name && a.persona_name !== a.account_name){
+    nm.appendChild(el('span', 'an', '('+(a.account_name||'')+')'));
+  }
   info.appendChild(nm);
   info.appendChild(el('div','acct-sub', target && steamOperation.phase === 'waiting' ? '等待 Steam 登录确认' : isCur ? ('当前登录 · 上次 '+fmtAcctTsShort(a.timestamp)) : fmtAcctTs(a.timestamp)));
   const op = el('div','op');
@@ -2396,6 +2519,7 @@ function closeAccountMenu(restoreFocus=false){
 document.addEventListener('contextmenu',e=>{
   e.preventDefault();
   closeAccountMenu();
+  if(typeof closeLolCopyMenu === 'function') closeLolCopyMenu();
   const card=e.target.closest('#acctCards .acct');
   if(!card) return;
   const account=state.accounts?.find(a=>accountKey(a)===card.dataset.account);
@@ -2412,11 +2536,15 @@ document.addEventListener('scroll',()=>closeAccountMenu(),true);
 window.addEventListener('resize',()=>closeAccountMenu());
 window.addEventListener('blur',()=>closeAccountMenu());
 $('accountMenu').addEventListener('keydown',e=>{
-  if(e.key==='Escape'){e.preventDefault();e.stopPropagation();closeAccountMenu(true);}
+  if(e.key==='Escape'){e.preventDefault();e.stopPropagation();closeAccountMenu(true);return;}
+  if(e.key==='Tab'){closeAccountMenu();return;}
   if(['ArrowUp','ArrowDown'].includes(e.key)){
     e.preventDefault();
     const buttons=[...$('accountMenu').querySelectorAll('button')];
-    buttons[(buttons.indexOf(document.activeElement)+1)%buttons.length].focus();
+    if(!buttons.length) return;
+    const curIdx = buttons.indexOf(document.activeElement);
+    const delta = e.key==='ArrowUp' ? -1 : 1;
+    buttons[(curIdx + delta + buttons.length) % buttons.length].focus();
   }
 });
 $('accountMenu').addEventListener('click',async e=>{
@@ -2513,12 +2641,12 @@ function parseLoginClipboard(text, knownAccounts=[]){
   return match?finish(match[1],match[3]):null;
 }
 let clipboardSequence=null, clipboardCredentials=null, clipboardRequest=null, clipboardEpoch=0, recognizeBusy=false;
-function canReadLoginClipboard(){return hasTauri && curPage()==='steam' && !anyModalOpen() && document.visibilityState==='visible' && document.hasFocus();}
+function canReadLoginClipboard(){return hasTauri && curPage()==='steam' && !anyModalOpen() && !document.hidden && document.visibilityState==='visible' && document.hasFocus();}
 function updateRecognitionButton(){
   const button=$('recognizeLogin');
   button.hidden=!clipboardCredentials;
   button.disabled=steamBusy() || recognizeBusy;
-  button.classList.toggle('primary',!button.disabled);
+  button.classList.toggle('steam-soft',!button.disabled);
 }
 function clearLoginClipboard(){clipboardEpoch++;clipboardSequence=null;clipboardCredentials=null;updateRecognitionButton();}
 async function refreshLoginClipboard(force=false){
@@ -2572,8 +2700,9 @@ $('doLogin').addEventListener('click', async ()=>{
   }catch(e){ toast(errText(e), 'err'); }   // 后端消息自含语境（超时≠失败等），不加"登录失败"前缀
   finally{ loginBusy=false; endSteamRequest(); }
 });
-/* 回车即提交（桌面习惯） */
+/* 回车即提交（桌面习惯，屏蔽输入法合成） */
 [$('fUser'),$('fPass')].forEach(i=>i.addEventListener('keydown', e=>{
+  if(e.isComposing || e.keyCode===229) return;
   if(e.key==='Enter' && !loginBusy) $('doLogin').click();
 }));
 
@@ -2663,7 +2792,7 @@ async function sharedBackupAction(action){
   if(backupTransferBusy() || Object.values(destinationForms).some(form=>form.busy)){sharedBackupFeedback('账号备份正在传输或测试，请稍后重试','error');return;}
   const button=$(action==='test'?'sharedBackupTest':'sharedBackupSave'),original=button.textContent;
   sharedBackupBusy=true;
-  [...SHARED_BACKUP_FIELDS,'sharedBackupTest','sharedBackupSave'].forEach(id=>$(id).disabled=true);
+  [...SHARED_BACKUP_FIELDS,'sharedBackupTest','sharedBackupSave','closeBackupSettings'].forEach(id=>$(id).disabled=true);
   button.innerHTML='<span class="spin-sm"></span> '+(action==='test'?'测试中…':'保存中…');
   sharedBackupFeedback(action==='test'?'正在验证公共 SFTP 连接…':'正在保存公共 SFTP 连接…');
   if(action==='test'){sharedBackupTestConfig=null;setSharedBackupTestStatus('testing');}
@@ -2683,7 +2812,7 @@ async function sharedBackupAction(action){
     if(action==='test'){sharedBackupTestConfig=null;setSharedBackupTestStatus('failed');}
   }finally{
     sharedBackupBusy=false;button.textContent=original;
-    [...SHARED_BACKUP_FIELDS,'sharedBackupTest','sharedBackupSave'].forEach(id=>$(id).disabled=false);
+    [...SHARED_BACKUP_FIELDS,'sharedBackupTest','sharedBackupSave','closeBackupSettings'].forEach(id=>$(id).disabled=false);
   }
 }
 async function destinationAction(game,action){
@@ -2729,19 +2858,31 @@ async function destinationAction(game,action){
 }
 function openSharedBackup(){
   sharedBackupReturnFocus=$('openBackupSettings');
-  $('sharedBackupMask').classList.add('show');$('closeBackupSettings').focus();
+  if(!sharedBackupDirty) sharedBackupFeedback('Steam 与 LOL 共用连接，保存后生效');
+  for(const game of ['steam','lol']){
+    if(!destinationForms[game].dirty) destinationFeedback(game, '');
+  }
+  $('sharedBackupMask').classList.add('show');syncModalInert();$('closeBackupSettings').focus();
   refreshSharedBackup(true);
 }
 function closeSharedBackup(){
-  $('sharedBackupMask').classList.remove('show');
-  sharedBackupReturnFocus?.focus();
+  if(sharedBackupBusy) return;
+  $('sharedBackupMask').classList.remove('show');syncModalInert();
+  if(sharedBackupReturnFocus?.isConnected) sharedBackupReturnFocus.focus();
+  sharedBackupReturnFocus=null;
 }
 function markSharedBackupDirty(clearFingerprint=false){
   sharedBackupDirty=true;sharedBackupTestConfig=null;setSharedBackupTestStatus('untested');
   if(clearFingerprint) sharedBackupFingerprint='';
   sharedBackupFeedback('连接已修改，保存后生效');
 }
-SHARED_BACKUP_FIELDS.forEach(id=>$(id).addEventListener('input',()=>markSharedBackupDirty(id==='sharedBackupHost'||id==='sharedBackupPort')));
+SHARED_BACKUP_FIELDS.forEach(id=>{
+  $(id).addEventListener('input',()=>markSharedBackupDirty(id==='sharedBackupHost'||id==='sharedBackupPort'));
+  $(id).addEventListener('keydown',e=>{
+    if(e.isComposing || e.keyCode===229) return;
+    if(e.key==='Enter'){ e.preventDefault(); sharedBackupAction('save'); }
+  });
+});
 for(const game of ['steam','lol']){
   const form=destinationForms[game],prefix=form.prefix;
   const dirty=()=>{form.dirty=true;form.tested=null;setDestinationTestStatus(game,'untested');destinationFeedback(game,'备份配置已修改，保存后生效');};
@@ -2939,16 +3080,18 @@ async function backupAction(action,account=null){
 }
 function openBackup(){
   backupReturnFocus = document.activeElement;
-  $('backupMask').classList.add('show');
+  if(!destinationForms.steam.dirty) destinationFeedback('steam', '');
+  $('backupMask').classList.add('show');syncModalInert();
   $('closeBackup').focus();
   refreshBackup();refreshSharedBackup();
 }
 function closeBackup(){
-  $('backupMask').classList.remove('show');
+  $('backupMask').classList.remove('show');syncModalInert();
   backupResult=null;
   backupPasswordAccount=null; backupPasswordDraft='';
   redrawBackupQueue();
-  if(backupReturnFocus) backupReturnFocus.focus();
+  if(backupReturnFocus?.isConnected) backupReturnFocus.focus();
+  backupReturnFocus=null;
 }
 $('openBackup').addEventListener('click',openBackup);
 $('closeBackup').addEventListener('click',closeBackup);
@@ -2987,11 +3130,15 @@ document.addEventListener('scroll', ()=>closeLolCopyMenu(), true);
 window.addEventListener('resize', ()=>closeLolCopyMenu());
 window.addEventListener('blur', ()=>closeLolCopyMenu());
 $('lolCopyMenu').addEventListener('keydown', e=>{
-  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeLolCopyMenu(true); }
+  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeLolCopyMenu(true); return; }
+  if(e.key==='Tab'){ closeLolCopyMenu(); return; }
   if(['ArrowUp','ArrowDown'].includes(e.key)){
     e.preventDefault();
     const buttons=[...$('lolCopyMenu').querySelectorAll('button')];
-    if(buttons.length) buttons[(buttons.indexOf(document.activeElement)+1)%buttons.length].focus();
+    if(!buttons.length) return;
+    const curIdx = buttons.indexOf(document.activeElement);
+    const delta = e.key==='ArrowUp' ? -1 : 1;
+    buttons[(curIdx + delta + buttons.length) % buttons.length].focus();
   }
 });
 $('lolCopyMenu').addEventListener('click', async e=>{
@@ -3005,9 +3152,14 @@ $('lolCopyMenu').addEventListener('click', async e=>{
   }catch(err){ toast(errText(err), 'err'); }
 });
 function renderLolAccounts(){
-  $('lolAcctCnt').textContent=String(lolAccounts.length);
+  $('lolAcctCnt').textContent=lolAccounts.length ? (lolAccounts.length + ' 个本地账号') : '';
   const list=$('lolCards'), previousScroll=list.scrollTop; list.replaceChildren();
-  if(!lolAccounts.length){ list.appendChild(el('div','logs-empty','暂无账号，请在上方添加')); return; }
+  if(!lolAccounts.length){
+    const empty=el('div','acct-empty');
+    empty.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-3.6 3.6-5.5 8-5.5s8 1.9 8 5.5"/></svg><div>暂无已保存的 LOL 账号</div><div class="sub">在上方输入账号密码保存，或复制单行账密后点击识别</div>';
+    list.appendChild(empty);
+    return;
+  }
   for(const account of lolAccounts){
     const filling=lolFillingAccount===account.account_name;
     const card=el('div','acct lol-account'+(filling?' filling':'')); card.dataset.account=account.account_name; card.tabIndex=0;
@@ -3078,8 +3230,13 @@ async function lolAccountAction(action,account=null){
   if(lolAccountBusy) return;
   if(!hasTauri){ toast(NO_TAURI_MSG,'err'); return; }
   const accountName=account?.account_name || $('lolUser').value.trim(), password=$('lolPass').value;
+  if(!account && action==='save') $('lolUser').value = accountName;
   const adding=action==='save' && !lolAccounts.some(a=>a.account_name.toLowerCase()===accountName.toLowerCase());
-  if(action==='save' && (!accountName || !password)){ toast('请输入 LOL 账号和密码','err'); return; }
+  if(action==='save' && (!accountName || !password)){
+    toast('请输入 LOL 账号和密码','err');
+    (!accountName ? $('lolUser') : $('lolPass')).focus();
+    return;
+  }
   setLolAccountBusy(true);
   try{
     await invoke('lol_account_'+action,action==='save'?{accountName,password}:action==='favorite'?{accountName,favorite:!account.favorite}:{accountName});
@@ -3105,7 +3262,7 @@ async function fillLolWeGame(account){
 $('lolAccountForm').addEventListener('submit',e=>{e.preventDefault();lolAccountAction('save');});
 $('lolCancelEdit').addEventListener('click',resetLolEditor);
 function refreshVisibleLolAccounts(){
-  if(hasTauri && curPage()==='lol' && document.visibilityState==='visible'){
+  if(hasTauri && curPage()==='lol' && !document.hidden && document.visibilityState==='visible'){
     refreshLolAccounts();
     if($('lolBackupMask').classList.contains('show')) refreshLolBackup();
   }
@@ -3123,7 +3280,11 @@ function componentFeedback(message,tone='info'){
 function renderWeGameComponent(){
   const busy=!!wegameComponentBusy, installed=wegameComponentState==='ready', restart=wegameComponentState==='restart_required';
   ['closeWeGameComponent','dismissWeGameComponent'].forEach(id=>$(id).disabled=wegameComponentBusy==='installing');
-  $('checkWeGameComponent').disabled=busy;
+  const recheckBtn=$('checkWeGameComponent');
+  recheckBtn.disabled=busy;
+  recheckBtn.classList.toggle('checking', wegameComponentBusy==='checking');
+  const recheckTxt=recheckBtn.querySelectorAll('span')[1];
+  if(recheckTxt) recheckTxt.textContent=wegameComponentBusy==='checking'?'检测中…':'重新检测';
   $('installWeGameComponent').disabled=busy || wegameComponentState!=='missing';
   $('installWeGameComponent').hidden=installed || restart;
   $('installWeGameComponent').textContent=wegameComponentBusy==='installing'?'正在安装…':'安装内置组件';
@@ -3153,15 +3314,16 @@ async function checkWeGameComponent(){
 async function openWeGameComponent(){
   if($('wegameComponentMask').classList.contains('show')) return;
   wegameComponentReturnFocus=document.activeElement;
-  $('wegameComponentMask').classList.add('show');$('closeWeGameComponent').focus();
+  $('wegameComponentMask').classList.add('show');syncModalInert();$('closeWeGameComponent').focus();
   if(!hasTauri){componentFeedback(NO_TAURI_MSG,'err');return;}
   await checkWeGameComponent();
 }
 function closeWeGameComponent(){
   if(wegameComponentBusy==='installing') return;
   ++wegameComponentEpoch;wegameComponentBusy=null;
-  $('wegameComponentMask').classList.remove('show');
+  $('wegameComponentMask').classList.remove('show');syncModalInert();
   if(wegameComponentReturnFocus?.isConnected) wegameComponentReturnFocus.focus();
+  wegameComponentReturnFocus=null;
 }
 async function installWeGameComponent(){
   if(wegameComponentBusy || wegameComponentState!=='missing' || !$('wegameComponentMask').classList.contains('show')) return;
@@ -3189,13 +3351,13 @@ $('wegameComponentMask').addEventListener('click',e=>{if(e.target===$('wegameCom
 let lolClipboardSequence=null, lolClipboardCredentials=null, lolClipboardRequest=null, lolClipboardEpoch=0, lolRecognizeBusy=false;
 let lolDraftVersion=0;
 function canReadLolLoginClipboard(){
-  return hasTauri && curPage()==='lol' && !lolEditing && !anyModalOpen() && document.visibilityState==='visible' && document.hasFocus();
+  return hasTauri && curPage()==='lol' && !lolEditing && !anyModalOpen() && !document.hidden && document.visibilityState==='visible' && document.hasFocus();
 }
 function updateLolRecognitionButton(){
   const button=$('recognizeLolAccount');
   button.hidden=!!lolEditing || !lolClipboardCredentials;
   button.disabled=lolAccountBusy || lolRecognizeBusy;
-  button.classList.toggle('primary',!button.disabled);
+  button.classList.toggle('lol-soft',!button.disabled);
 }
 function clearLolLoginClipboard(){
   lolClipboardEpoch++; lolClipboardSequence=null; lolClipboardCredentials=null; updateLolRecognitionButton();
@@ -3263,9 +3425,15 @@ function renderLolBackupQueue(rows){
   const list=$('lolBackupQueueList'); list.replaceChildren();
   const busy=lolBackupBusy || lolBackupSnapshot?.status==='syncing';
   $('lolBackupSync').disabled=busy || !rows.length;
-  if(!rows.length){ list.appendChild(el('div','backup-empty','暂无待同步账号')); return; }
+  if(!rows.length){
+    const empty=el('div','backup-empty');
+    empty.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="m8 12 3 3 5-6"/></svg><div>暂无待同步账号</div><div>已同步账号无需重复上传</div>';
+    list.appendChild(empty);
+    return;
+  }
   rows.forEach(row=>{
     const card=el('div','backup-account'); card.dataset.account=row.account;
+    card.appendChild(el('div','avatar',firstChar(row.account).toUpperCase()));
     const info=el('div','acct-info'); info.appendChild(el('div','acct-name',row.account));
     info.appendChild(el('div','acct-sub','已保存密码 · 待同步'));
     const button=el('button','btn',lolBackupBusy && lolBackupSyncAccount===row.account?'同步中…':'同步');
@@ -3331,15 +3499,17 @@ async function lolBackupAction(action,account=null){
 }
 function openLolBackup(){
   lolBackupReturnFocus = document.activeElement;
-  $('lolBackupMask').classList.add('show');
+  if(!destinationForms.lol.dirty) destinationFeedback('lol', '');
+  $('lolBackupMask').classList.add('show');syncModalInert();
   $('closeLolBackup').focus();
   refreshLolBackup();refreshSharedBackup();
 }
 function closeLolBackup(){
-  $('lolBackupMask').classList.remove('show');
+  $('lolBackupMask').classList.remove('show');syncModalInert();
   lolBackupResult=null;
   redrawLolBackupQueue();
-  if(lolBackupReturnFocus) lolBackupReturnFocus.focus();
+  if(lolBackupReturnFocus?.isConnected) lolBackupReturnFocus.focus();
+  lolBackupReturnFocus=null;
 }
 $('openLolBackup').addEventListener('click',openLolBackup);
 $('closeLolBackup').addEventListener('click',closeLolBackup);
@@ -3369,6 +3539,7 @@ function dayLabel(d){
 }
 function entryEl(lg){
   const d = new Date(lg.ts_ms);
+  const isToday = dayKey(d) === dayKey(new Date());
   const km = KINDS[lg.kind] || {cls:'', label:lg.kind};
   const e = el('div', 'entry'+(lg.ok?'':' fail'));
   const icoCls = lg.ok ? ('k-' + (km.cls || 'steam')) : 'k-warn';
@@ -3381,23 +3552,49 @@ function entryEl(lg){
   title.appendChild(tt);
   title.appendChild(el('span','tag '+km.cls, km.label));
   title.appendChild(el('span','tag '+(lg.ok?'ok':'err'), lg.ok?'成功':'失败'));
-  title.appendChild(el('span','e-time', fmtMDHM(d)));
+  const timeEl = el('span','e-time', isToday ? fmtHM(d) : fmtMDHM(d));
+  timeEl.title = `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${fmtHM(d)}:${pad(d.getSeconds())}`;
+  title.appendChild(timeEl);
   body.appendChild(title);
   if(lg.detail || !lg.ok){
-    const desc = el('div','e-desc' + (!lg.ok || lg.detail ? ' copyable' : ''));
-    const textSpan = el('span', null, lg.detail || lg.title || '');
+    const rawDetail = lg.detail || '无附加详情 · 点击复制标题';
+    const isLong = !!lg.detail && (lg.detail.length > 160 || (lg.detail.match(/\n/g) || []).length >= 4);
+    const desc = el('div','e-desc copyable');
+    desc.tabIndex = 0;
+    desc.setAttribute('role', 'button');
+    const textSpan = el('span', 'e-desc-text' + (isLong ? ' clamped' : ''), rawDetail);
     desc.appendChild(textSpan);
+    if(isLong){
+      const expandBtn = el('button', 'e-expand-btn', '展开');
+      expandBtn.type = 'button';
+      expandBtn.setAttribute('aria-expanded', 'false');
+      expandBtn.addEventListener('click', ev=>{
+        ev.stopPropagation();
+        const clamped = textSpan.classList.toggle('clamped');
+        expandBtn.textContent = clamped ? '展开' : '收起';
+        expandBtn.setAttribute('aria-expanded', String(!clamped));
+      });
+      desc.appendChild(expandBtn);
+    }
     if(!lg.ok){
       desc.appendChild(el('span', 'e-copy-hint', '点击复制'));
       desc.title = '点击复制失败详情';
     } else {
       desc.title = '点击复制详情';
     }
-    desc.addEventListener('click', async ()=>{
+    const doCopy = async ()=>{
       const full = lg.detail ? ((lg.title ? lg.title + '：' : '') + lg.detail) : (lg.title || '');
       if(!full) return;
       try{ await copyTextToClipboard(full); toast('已复制日志详情', 'ok'); }
       catch(err){ toast(errText(err), 'err'); }
+    };
+    desc.addEventListener('click', doCopy);
+    desc.addEventListener('keydown', ev=>{
+      if(ev.key==='Enter' || ev.key===' '){
+        if(ev.target.closest('.e-expand-btn')) return;
+        ev.preventDefault();
+        doCopy();
+      }
     });
     body.appendChild(desc);
   }
@@ -3418,17 +3615,31 @@ function renderLogs(){
     }
     return true;
   });
+  updateClearLogsButton();
   if(!allLogs.length){
     const empty = el('div','logs-empty');
     empty.innerHTML = '<svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" style="opacity:.55"><path d="M4 6h16M4 12h10M4 18h13"/></svg>'
-      + '<div style="margin-top:8px">暂无覆盖记录</div>'
-      + '<div style="font-size:10.5px;margin-top:4px;color:var(--txt3)">执行守护覆盖 / 账号切换后将在此显示</div>';
+      + '<div style="margin-top:8px">暂无操作日志</div>'
+      + '<div style="font-size:10.5px;margin-top:4px;color:var(--txt3)">执行守护覆盖 / 自动化 / 账号切换后将在此显示</div>';
     list.appendChild(empty);
     return;
   }
   if(!logs.length){
     const empty = el('div','logs-empty');
-    empty.textContent = '当前筛选条件下暂无匹配日志';
+    empty.appendChild(el('div', null, '当前筛选条件下暂无匹配日志'));
+    const resetBtn = el('button', 'btn', '重置筛选');
+    resetBtn.type = 'button';
+    resetBtn.style.marginTop = '10px';
+    resetBtn.addEventListener('click', ()=>{
+      state.logOnlyFail = false;
+      state.logQuery = '';
+      $('logOnlyFail').classList.remove('on');
+      $('logOnlyFail').setAttribute('aria-pressed', 'false');
+      $('logSearch').value = '';
+      $('logSearchClear').hidden = true;
+      renderLogs();
+    });
+    empty.appendChild(resetBtn);
     list.appendChild(empty);
     return;
   }
@@ -3464,11 +3675,17 @@ $('logSearchClear').addEventListener('click', ()=>{
   $('logSearch').focus();
 });
 let logRequest = 0, logClearBusy = false;
-const LOG_FILTER_LABELS = {all:'全部',lol:'LOL 守护',steam:'Steam 覆盖',acct:'账号切换'};
+const LOG_FILTER_LABELS = {all:'全部',lol:'LOL 操作',steam:'Steam 覆盖',acct:'账号切换'};
 function updateClearLogsButton(){
   const button=$('clearLogs'), label=LOG_FILTER_LABELS[state.logFilter] || '当前分类';
-  button.disabled=logClearBusy;
-  button.ariaLabel='清除'+label+'日志';
+  const labelNode=$('clearLogsLabel');
+  const hasAny = Array.isArray(state.logs) && state.logs.length > 0;
+  button.disabled = logClearBusy || (hasTauri && state.logsLoaded && !hasAny);
+  button.setAttribute('aria-label', '清除'+label+'日志');
+  if(labelNode) labelNode.textContent = state.logFilter==='all' ? '清除全部' : ('清除'+label);
+  button.title = (state.logOnlyFail || (state.logQuery||'').trim())
+    ? ('将清除全部「'+label+'」日志（不受搜索/仅失败筛选影响）')
+    : ('清除'+label+'日志');
 }
 async function loadLogs(){
   const request = ++logRequest, filter=state.logFilter;
@@ -3544,12 +3761,12 @@ function openPath(focus){
   $('mLolPath').value = (state.status && state.status.lol_root) || '';
   $('mSteamPath').value = (state.status && state.status.steam_root) || '';
   clearPathErr(); resetPathNote();
-  pathMask.classList.add('show');
+  pathMask.classList.add('show');syncModalInert();
   (focus==='steam' ? $('mSteamPath') : $('mLolPath')).focus();
 }
 function closePathModal(){
   if(pathBusy) return;
-  pathMask.classList.remove('show');
+  pathMask.classList.remove('show');syncModalInert();
   if(pathReturnFocus?.isConnected) pathReturnFocus.focus();
   pathReturnFocus = null;
 }
@@ -3613,6 +3830,10 @@ $('cancelPath').addEventListener('click', closePathModal);
 pathMask.addEventListener('click', e=>{ if(e.target===pathMask) closePathModal(); });
 $('savePath').addEventListener('click', ()=>submitPathForm(true));
 $('reDetectPath').addEventListener('click', ()=>submitPathForm(false));
+[$('mLolPath'), $('mSteamPath')].forEach(inp=>inp.addEventListener('keydown', e=>{
+  if(e.isComposing || e.keyCode===229) return;
+  if(e.key==='Enter'){ e.preventDefault(); submitPathForm(true); }
+}));
 
 /* ---------- 设置页：改动即收集进 Settings，防抖 300ms 串行回存，失败自动回滚 UI ---------- */
 let settingsTimer = null;
@@ -3624,12 +3845,13 @@ async function flushSettings(){
   try{
     while(settingsPending){
       settingsPending = false;
+      if(settingsTimer){ clearTimeout(settingsTimer); settingsTimer = null; }
       const settings = structuredClone(state.settings);
       try{
         await invoke('set_settings', {settings});
         lastSavedSettings = structuredClone(settings);
       }catch(e){
-        if(!settingsPending && lastSavedSettings) applySettings(structuredClone(lastSavedSettings), true);
+        if(!settingsPending && !settingsTimer && lastSavedSettings) applySettings(structuredClone(lastSavedSettings), true);
         toast('设置保存失败：'+errText(e), 'err');
       }
     }
@@ -3658,15 +3880,23 @@ function toggleSettingSwitch(elId, field){
 });
 $('segClose').addEventListener('click', e=>{
   const b = e.target.closest('button'); if(!b || !state.settings) return;
-  document.querySelectorAll('#segClose button').forEach(x=>x.classList.remove('on'));
+  document.querySelectorAll('#segClose button').forEach(x=>{
+    x.classList.remove('on');
+    x.setAttribute('aria-pressed', 'false');
+  });
   b.classList.add('on');
+  b.setAttribute('aria-pressed', 'true');
   state.settings.close_behavior = b.dataset.v;
   queueSaveSettings();
 });
 $('swatches').addEventListener('click', e=>{
   const w = e.target.closest('.sw'); if(!w || !state.settings) return;
-  document.querySelectorAll('#swatches .sw').forEach(x=>x.classList.remove('on'));
+  document.querySelectorAll('#swatches .sw').forEach(x=>{
+    x.classList.remove('on');
+    x.setAttribute('aria-pressed', 'false');
+  });
   w.classList.add('on');
+  w.setAttribute('aria-pressed', 'true');
   state.settings.accent = w.dataset.c;
   applyAccent(w.dataset.c);
   queueSaveSettings();
@@ -3691,7 +3921,7 @@ $('btnClose').addEventListener('click', async ()=>{
 
 /* ---------- 版本更新：后台检查，发现新版本后持续提示，点击下载最新 release 的 exe ---------- */
 let updateSnapshot={current_version:'',latest_version:null,available:false,status:'idle',message:'',downloaded_path:null};
-let updateRevision=0, updateActionBusy=false, updateActionKind=null;
+let updateStatusRev=0, updateActionSeq=0, updateActionBusy=false, updateActionKind=null;
 function updateVersion(v){return String(v || '').replace(/^v/i,'');}
 function renderUpdate(){
   const snapshot=updateSnapshot, status=snapshot.status || 'idle';
@@ -3703,7 +3933,7 @@ function renderUpdate(){
   for(const id of ['titleUpdateBadge','aboutUpdateBadge']){
     const badge=$(id);
     badge.hidden=!available;
-    badge.textContent=available?'有最新版本 v'+latest:'';
+    badge.textContent=available?(status==='downloaded'?'已下载 v'+latest:'有最新版本 v'+latest):'';
     badge.disabled=busy;
     badge.ariaLabel=status==='downloaded'?'新版本 v'+latest+' 已下载，点击打开所在文件夹':'下载最新版本 v'+latest;
   }
@@ -3728,29 +3958,31 @@ function applyUpdate(snapshot){
   renderUpdate();
 }
 async function refreshUpdateStatus(){
-  const revision=updateRevision;
+  const rev=updateStatusRev, actSeq=updateActionSeq;
   try{
     const snapshot=await invoke('update_status');
-    if(revision===updateRevision) applyUpdate(snapshot);
+    if(rev===updateStatusRev && actSeq===updateActionSeq) applyUpdate(snapshot);
   }catch(_){ /* 后台更新状态暂不可用时保留本地版本，手动检查可重试。 */ }
 }
 async function runUpdate(){
   if(updateActionBusy || ['checking','downloading'].includes(updateSnapshot.status)) return;
   if(!hasTauri){toast(NO_TAURI_MSG,'err');return;}
   const isOpenFolder = updateSnapshot.status==='downloaded' && !!updateSnapshot.available;
-  const download=!!updateSnapshot.available, revision=++updateRevision;
+  const download=!!updateSnapshot.available, actSeq=++updateActionSeq;
+  updateStatusRev++;
   updateActionKind = isOpenFolder ? 'open' : download ? 'download' : 'check';
   updateActionBusy=true;
   renderUpdate();
   try{
     const snapshot=await invoke(download?'download_update':'check_update');
-    if(revision===updateRevision) applyUpdate(snapshot);
+    if(actSeq===updateActionSeq && snapshot) applyUpdate(snapshot);
     if(snapshot?.status==='error') toast(snapshot.message || (download?'更新下载失败':'检查更新失败'),'err');
+    else if(snapshot?.status==='checking') { /* 后台仍在检查，静默等待 update-changed 推送 */ }
     else if(snapshot?.status==='downloaded') toast(isOpenFolder ? '已打开下载文件夹' : ('新版本已保存'+(snapshot.downloaded_path?'：'+snapshot.downloaded_path:'')),'ok');
     else if(snapshot?.available) toast('发现最新版本 v'+updateVersion(snapshot.latest_version),'ok');
     else toast(snapshot?.message || '当前已是最新版本','ok');
   }catch(e){
-    applyUpdate({status:'error',message:errText(e)});
+    if(actSeq===updateActionSeq) applyUpdate({status:'error',message:errText(e)});
     toast((download?'更新下载失败：':'检查更新失败：')+errText(e),'err');
   }finally{updateActionBusy=false;updateActionKind=null;renderUpdate();}
 }
@@ -3775,6 +4007,7 @@ const lolToolsState = {
   running: false,
   stopping: false,
   activeRunId: null,
+  lastProgress: null,
   lastTaskCommand: null,
   lastResult: null,
   priceAsc: true,
@@ -3823,7 +4056,7 @@ const LT_PHASE_LABELS = {
 
 /* 国服全部英雄汉字全拼表（已修复 fu 覆盖 bian:蝙 的重复字） + Intl.Collator 首字母兜底 */
 const LT_PY_MAP = (() => {
-  const spec = 'a:阿|ai:艾爱|an:安暗|ao:奥傲|ba:巴爸|bai:百|ban:板|bang:邦|bao:宝暴豹爆|bei:北贝卑蓓|bi:比|bian:蝙|biao:标|bing:冰|bo:波博|bu:不布|cai:才|can:残|cao:草|ce:策|chang:长唱|chao:潮|che:车|cheng:城惩|chi:斥炽|chou:丑愁|chu:触雏|chui:锤|ci:刺茨|cui:崔翠|da:大打达|dai:黛|dan:丹弹|dao:刀|de:德|di:地帝迪敌涤|dian:典电|ding:丁|dong:冬|duan:断|dun:盾顿遁|duo:多夺堕|e:厄俄恶鳄|en:恩|er:尔|fa:发法|fang:放|fei:斐菲费飞|fen:芬|feng:封风锋|fo:佛|fu:夫弗妇福符芙蝠|gai:盖|gan:甘|gang:钢|ge:哥戈格歌割|geng:更|gong:公弓|gou:狗|gu:古|guai:怪|guan:官管|guang:光|gui:诡鬼龟瑰|guo:果|ha:哈|hai:海|han:含寒|hao:好耗豪|he:和河赫|hei:黑|heng:恒|hong:红|hou:候猴|hu:护胡|hua:化画花|huan:幻唤|huang:皇荒凰|hui:灰辉慧彗|hun:魂|huo:火|ji:基姬机极棘疾祭|jia:加嘉甲贾|jian:剑箭间|jiao:皎鲛|jie:姐婕戒捷劫解界|jin:金烬|jing:精警镜|jiu:九酒|ju:巨惧|jue:爵珏|ka:卡|kai:凯铠|ke:克客科|kong:恐空|kou:口|ku:库苦|kuang:狂|kui:奎|la:拉菈|lai:来莱籁|lan:兰|lang:朗狼|lao:佬姥老|le:乐勒|lei:雷蕾|li:丽力利李梨理璃离|lian:炼镰|lie:烈裂|lin:凛林琳|ling:灵翎领|liu:流琉|long:隆龙|lu:卢璐鲁撸|luan:乱|lun:伦轮|luo:洛罗萝落|lv:律|ma:妈玛蚂|mai:麦|man:蛮|mang:盲芒|mao:猫茂|mei:梅玫美|men:门|meng:梦蒙|mi:咪弥迷米蜜|mian:面|miao:秒|mie:灭|min:敏|ming:命明冥|mo:墨莫魔默|mu:姆木暮母牧|na:娜纳|nai:乃奈奶|nan:南男|nei:内|ni:尼妮逆|nian:年|niao:鸟|niu:牛|nu:努怒|nv:女|ou:欧|pa:帕|pai:派牌|pan:潘|pao:咆炮|pei:佩|pen:喷|pi:披皮|po:破|pu:普|qi:奇汽骑齐启|qian:千倩|qiang:枪蔷|qie:切|qin:琴|qing:青|qiu:丘酋|qu:曲屈驱|quan:拳|que:雀|qun:群|ran:燃|ren:人刃|ri:日|rong:熔荣镕|rou:肉|ru:如|rui:瑞锐芮|sa:撒萨|sai:塞赛|san:三|sang:桑|se:瑟|sen:森|sha:沙莎|shan:山|shang:上尚殇赏|shao:哨少|she:射蛇|shen:慎深神|sheng:圣生|shi:世使士失师时嗜石誓|shou:手守兽收首|shu:术属曙树|shuang:双霜|shui:水|si:丝司斯死|song:颂|su:素肃|suo:索锁娑|ta:塔|tai:台泰|tan:坦|tang:螳|tao:逃|te:特|teng:腾|ti:提涕|tie:铁|ting:霆|tong:桶通统|tou:头投|tu:兔图屠徒|tun:吞|tuo:托|wa:娃瓦|wai:外|wan:万腕|wang:王|wei:威尾微维畏韦薇蔚未|wen:文温雯瘟|weng:翁|wo:沃|wu:乌悟无武巫舞|xi:希汐西锡|xia:侠瞎霞|xian:仙险|xiang:像祥|xiao:小哮|xie:械邪|xin:信辛心|xing:兴刑星猩行|xiu:羞|xu:虚|xue:雪血|xun:迅|ya:亚牙鸦|yan:炎眼|yao:妖耀|ye:夜耶野|yi:义伊医异易毅翼裔意|yin:因隐|ying:影英|yong:勇永拥|you:悠游|yu:羽狱鱼|yuan:元原远渊源|yue:悦月|yun:云运芸|zai:灾|zao:造|ze:泽|zha:扎蚱|zhan:战|zhao:赵|zhe:者|zheng:争正|zhi:之制执志知蜘|zhong:众|zhu:主烛蛛铸逐|zhuan:转|zhuang:庄|zhui:追|zi:兹子|zong:总|zu:族祖诅|zui:罪|zuo:佐';
+  const spec = 'a:阿|ai:艾爱|an:安暗|ao:奥傲|ba:巴爸|bai:百|ban:板|bang:邦|bao:宝暴豹爆|bei:北贝卑蓓|bi:比|bian:蝙|biao:标|bing:冰|bo:波博|bu:不布|cai:才|can:残|cao:草|ce:策|chang:长唱|chao:潮|che:车|cheng:城惩|chi:斥炽|chou:丑愁|chu:触雏|chui:锤|ci:刺茨|cui:崔翠|da:大打达|dai:黛戴|dan:丹弹|dao:刀|de:德|di:地帝迪敌涤|dian:典电|ding:丁|dong:冬|duan:断|dun:盾顿遁|duo:多夺堕|e:厄俄恶鳄|en:恩|er:尔|fa:发法|fang:放|fei:斐菲费飞|fen:芬|feng:封风锋|fo:佛|fu:夫弗妇福符芙蝠|gai:盖|gan:甘|gang:钢|ge:哥戈格歌割|geng:更|gong:公弓|gou:狗|gu:古|guai:怪|guan:官管|guang:光|gui:诡鬼龟瑰|guo:果|ha:哈|hai:海|han:含寒|hao:好耗豪|he:和河赫|hei:黑|heng:恒|hong:红|hou:候猴|hu:护胡|hua:化画花|huan:幻唤|huang:皇荒凰|hui:灰辉慧彗|hun:魂|huo:火|ji:基姬机极棘疾祭吉|jia:加嘉甲贾迦|jian:剑箭间|jiao:皎鲛|jie:姐婕戒捷劫解界杰|jin:金烬|jing:精警镜|jiu:九酒|ju:巨惧|jue:爵珏|ka:卡|kai:凯铠|ke:克客科|kong:恐空|kou:口|ku:库苦|kuang:狂|kui:奎|la:拉菈|lai:来莱籁|lan:兰|lang:朗狼|lao:佬姥老|le:乐勒|lei:雷蕾|li:丽力利李梨理璃离里莉|lian:炼镰|lie:烈裂|lin:凛林琳|ling:灵翎领|liu:流琉|long:隆龙|lu:卢璐鲁撸|luan:乱|lun:伦轮|luo:洛罗萝落|lv:律|ma:妈玛蚂|mai:麦|man:蛮|mang:盲芒|mao:猫茂|mei:梅玫美|men:门|meng:梦蒙|mi:咪弥迷米蜜|mian:面|miao:秒|mie:灭|min:敏|ming:命明冥|mo:墨莫魔默|mu:姆木暮母牧|na:娜纳|nai:乃奈奶|nan:南男|nei:内|ni:尼妮逆|nian:年|niao:鸟|niu:牛|nu:努怒|nv:女|ou:欧|pa:帕|pai:派牌|pan:潘|pao:咆炮|pei:佩|pen:喷|pi:披皮|po:破|pu:普|qi:奇汽骑齐启|qian:千倩|qiang:枪蔷|qie:切|qin:琴|qing:青|qiu:丘酋|qu:曲屈驱|quan:拳犬|que:雀|qun:群|ran:燃|ren:人刃|ri:日|rong:熔荣镕|rou:肉|ru:如|rui:瑞锐芮|sa:撒萨|sai:塞赛|san:三|sang:桑|se:瑟|sen:森|sha:沙莎|shan:山|shang:上尚殇赏|shao:哨少|she:射蛇|shen:慎深神|sheng:圣生|shi:世使士失师时嗜石誓|shou:手守兽收首|shu:术属曙树|shuang:双霜|shui:水|si:丝司斯死四|song:颂|su:素肃|sun:孙|suo:索锁娑|ta:塔|tai:台泰|tan:坦|tang:螳|tao:逃|te:特|teng:腾|ti:提涕|tie:铁|ting:霆|tong:桶通统|tou:头投|tu:兔图屠徒|tun:吞|tuo:托|wa:娃瓦|wai:外|wan:万腕|wang:王|wei:威尾微维畏韦薇蔚未|wen:文温雯瘟|weng:翁|wo:沃|wu:乌悟无武巫舞|xi:希汐西锡|xia:侠瞎霞|xian:仙险|xiang:像祥|xiao:小哮|xie:械邪|xin:信辛心|xing:兴刑星猩行|xiu:羞|xu:虚|xue:雪血|xun:迅|ya:亚牙鸦娅垭|yan:炎眼|yao:妖耀|ye:夜耶野|yi:义伊医异易毅翼裔意|yin:因隐|ying:影英|yong:勇永拥|you:悠游|yu:羽狱鱼|yuan:元原远渊源|yue:悦月约|yun:云运芸|zai:灾|zao:造|ze:泽|zha:扎蚱|zhan:战|zhao:赵|zhe:者|zheng:争正|zhi:之制执志知蜘|zhong:众|zhu:主烛蛛铸逐|zhuan:转|zhuang:庄|zhui:追|zi:兹子|zong:总|zu:族祖诅|zui:罪|zuo:佐';
   const m = Object.create(null);
   for(const part of spec.split('|')){
     const [py, chars] = part.split(':');
@@ -4085,18 +4318,33 @@ function renderLolToolsControls(){
   $('ltPrioCount').textContent = String(lolToolsState.priority.length);
   $('ltDrawerCount').textContent = `队列 ${lolToolsState.priority.length}`;
 
-  const beTotal = lolToolsState.beCapsuleCount + lolToolsState.beShardCount + lolToolsState.bePermCount;
+  const beTotal = lolToolsState.beCapsuleCount + Math.max(lolToolsState.beLootCount, lolToolsState.beShardCount + lolToolsState.bePermCount);
   const oeTotal = lolToolsState.oeLootCount;
   $('ltBeLootSub').textContent = ready ? String(beTotal) : '—';
   $('ltOeLootSub').textContent = ready ? String(oeTotal) : '—';
   $('ltPriceSort').textContent = lolToolsState.priceAsc ? '价格 ↑' : '价格 ↓';
 
-  $('ltBuyBtn').disabled = !ready || busy;
-  $('ltDisenchantBeBtn').disabled = !ready || busy;
-  $('ltDisenchantOeBtn').disabled = !ready || busy;
-  $('ltBuyBtn').title = ready ? '点击立即按下方优先队列仅使用蓝色精萃购买英雄' : '请先启动并登录 LOL 客户端进入大厅';
-  $('ltDisenchantBeBtn').title = ready ? '点击立即开启英雄胶囊/魔法引擎，并分解英雄碎片与永久英雄' : '请先启动并登录 LOL 客户端进入大厅';
-  $('ltDisenchantOeBtn').title = ready ? '点击立即分解皮肤碎片、永恒星碑碎片、守卫、图标、表情等战利品' : '请先启动并登录 LOL 客户端进入大厅';
+  const buyBtn = $('ltBuyBtn'), beBtn = $('ltDisenchantBeBtn'), oeBtn = $('ltDisenchantOeBtn');
+  buyBtn.disabled = !ready || busy;
+  beBtn.disabled = !ready || busy;
+  oeBtn.disabled = !ready || busy;
+  buyBtn.classList.toggle('is-active-task', busy && lolToolsState.lastTaskCommand === 'lol_tools_buy_champions');
+  beBtn.classList.toggle('is-active-task', busy && lolToolsState.lastTaskCommand === 'lol_tools_disenchant_be');
+  oeBtn.classList.toggle('is-active-task', busy && lolToolsState.lastTaskCommand === 'lol_tools_disenchant_oe');
+  buyBtn.classList.toggle('is-empty', ready && !busy && unownedCount === 0 && lolToolsState.champions.length > 0);
+  beBtn.classList.toggle('is-empty', ready && !busy && beTotal === 0);
+  oeBtn.classList.toggle('is-empty', ready && !busy && oeTotal === 0);
+  const beExpTxt = lolToolsState.beExpectedEssence != null ? `，预计 +${Number(lolToolsState.beExpectedEssence).toLocaleString('en-US')} BE` : '';
+  const oeExpTxt = lolToolsState.oeExpectedEssence != null ? `，预计 +${Number(lolToolsState.oeExpectedEssence).toLocaleString('en-US')} OE` : '';
+  buyBtn.title = ready
+    ? (unownedCount > 0 ? `点击立即按下方优先队列仅使用蓝色精萃购买英雄（未拥有 ${unownedCount} 位）` : '已拥有全部英雄')
+    : '请先启动并登录 LOL 客户端进入大厅';
+  beBtn.title = ready
+    ? `点击立即开启胶囊 ${lolToolsState.beCapsuleCount} 个，分解碎片 ${lolToolsState.beShardCount} / 永久 ${lolToolsState.bePermCount}${beExpTxt}`
+    : '请先启动并登录 LOL 客户端进入大厅';
+  oeBtn.title = ready
+    ? `点击立即分解皮肤 ${lolToolsState.oeSkinShardCount} / 星碑 ${lolToolsState.oeStatstoneCount} / 其他 ${lolToolsState.oeOtherCount}${oeExpTxt}`
+    : '请先启动并登录 LOL 客户端进入大厅';
 
   // 运行期间及初始配置加载完成前锁定队列编辑与策略开关
   $('ltOpenPicker').disabled = locked;
@@ -4105,9 +4353,11 @@ function renderLolToolsControls(){
   fillEl.classList.toggle('on', !!lolToolsState.fillCheapest);
   fillEl.setAttribute('aria-checked', String(!!lolToolsState.fillCheapest));
   fillEl.setAttribute('aria-disabled', String(locked));
+  fillEl.closest('.lt-fill-inline')?.classList.toggle('is-locked', locked);
   stopEl.classList.toggle('on', !!lolToolsState.stopOnUnaffordable);
   stopEl.setAttribute('aria-checked', String(!!lolToolsState.stopOnUnaffordable));
   stopEl.setAttribute('aria-disabled', String(locked));
+  stopEl.closest('.lt-fill-inline')?.classList.toggle('is-locked', locked);
 
   if(locked) resetLtClearConfirm();
   updateLolToolsEntryBadge();
@@ -4156,6 +4406,24 @@ const LT_ACT_SVGS = {
   del: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true"><path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/></svg>',
 };
 
+/* 滚动渐变遮罩：仅在对应方向尚有溢出内容时显现 */
+function updateScrollFade(el){
+  if(!el) return;
+  const max = el.scrollWidth - el.clientWidth;
+  if(max <= 2){
+    el.classList.remove('lt-scroll-fade-l', 'lt-scroll-fade-r', 'lt-scroll-fade-lr');
+    return;
+  }
+  const left = el.scrollLeft > 2;
+  const right = el.scrollLeft < max - 2;
+  el.classList.toggle('lt-scroll-fade-l', left && !right);
+  el.classList.toggle('lt-scroll-fade-r', !left && right);
+  el.classList.toggle('lt-scroll-fade-lr', left && right);
+}
+function refreshAllScrollFades(){
+  document.querySelectorAll('#ltPickerDrawer .lt-filter-row, #ltDrawerQueueStrip').forEach(updateScrollFade);
+}
+
 /* 渲染抽屉内横向已选队列小头像条（点击即移出） */
 function renderLolDrawerQueueStrip(){
   const strip = $('ltDrawerQueueStrip');
@@ -4164,6 +4432,7 @@ function renderLolDrawerQueueStrip(){
   if(!list.length){
     strip.hidden = true;
     strip.innerHTML = '';
+    updateScrollFade(strip);
     return;
   }
   const byId = new Map(lolToolsState.champions.map(c => [c.id, c]));
@@ -4182,6 +4451,7 @@ function renderLolDrawerQueueStrip(){
       <span class="lt-dq-fb" aria-hidden="true">${esc(fbChar)}</span>${imgHtml}<span class="lt-dq-idx">${idx + 1}</span><span class="lt-dq-del" aria-hidden="true">×</span>
     </button>`;
   }).join('');
+  updateScrollFade(strip);
 }
 
 /* DOM 防闪烁签名缓存：后台静默轮询数据无变化时不重建列表，保留滚动/焦点/悬停 */
@@ -4209,7 +4479,11 @@ function renderLolPriorityList(opts = {}){
   } else if(plan.unownedTotal === 0 && lolToolsState.champions.length > 0){
     summaryEl.innerHTML = '<strong>已拥有全部英雄</strong>';
   } else if(plan.totalBought > 0){
-    summaryEl.innerHTML = `预计可买 <strong>${plan.totalBought} 位</strong>（优先 ${plan.prioBoughtCount} + 补齐 ${plan.fillBoughtCount}），耗 <strong>${plan.totalCost.toLocaleString('en-US')} BE</strong> · 余 ${plan.remainBe.toLocaleString('en-US')} BE`;
+    const parts = [];
+    if(plan.prioBoughtCount > 0) parts.push(`优先 ${plan.prioBoughtCount}`);
+    if(plan.fillBoughtCount > 0) parts.push(`补齐 ${plan.fillBoughtCount}`);
+    const detailTxt = parts.length ? `（${parts.join(' + ')}）` : '';
+    summaryEl.innerHTML = `预计可买 <strong>${plan.totalBought} 位</strong>${detailTxt}，耗 <strong>${plan.totalCost.toLocaleString('en-US')} BE</strong> · 余 ${plan.remainBe.toLocaleString('en-US')} BE`;
   } else if(plan.stoppedAtPriority){
     summaryEl.innerHTML = `<span class="dim">首位优先「${esc(plan.blockingName)}」差 ${plan.blockingShortfall.toLocaleString('en-US')} BE，已按策略停止扣费</span>`;
   } else {
@@ -4221,6 +4495,7 @@ function renderLolPriorityList(opts = {}){
   const nextPrioSig = [
     locked ? '1' : '0',
     hasTauri && !lolToolsState.configLoaded ? '0' : '1',
+    ltIconEpoch,
     opts.flashId ?? '',
     ...lolToolsState.priority.map(id => {
       const c = byId.get(id);
@@ -4289,12 +4564,22 @@ function renderLolPriorityList(opts = {}){
     }
   }
   if(opts.restoreFocus){
-    const { id, act } = opts.restoreFocus;
-    const row = prioEl.querySelector(`.lt-prio-item[data-id="${id}"]`);
-    if(row){
-      const target = row.querySelector(`button[data-act="${act}"]:not([disabled])`)
-        || row.querySelector('button[data-act]:not([disabled])');
-      target?.focus();
+    const { id, act, nextIndex } = opts.restoreFocus;
+    if(id != null){
+      const row = prioEl.querySelector(`.lt-prio-item[data-id="${id}"]`);
+      if(row){
+        const target = row.querySelector(`button[data-act="${act}"]:not([disabled])`)
+          || row.querySelector('button[data-act]:not([disabled])');
+        target?.focus();
+      }
+    } else if(typeof nextIndex === 'number'){
+      const rows = prioEl.querySelectorAll('.lt-prio-item');
+      const fallbackRow = rows[Math.min(nextIndex, rows.length - 1)];
+      if(fallbackRow){
+        fallbackRow.querySelector('button[data-act="del"]:not([disabled])')?.focus();
+      } else {
+        $('ltOpenPicker')?.focus();
+      }
     }
   }
   renderLolDrawerQueueStrip();
@@ -4312,15 +4597,17 @@ function renderLolDrawerFilters(){
   if(priceBox){
     const chips = [
       `<button type="button" class="lt-fchip${lolToolsState.priceFilter == null ? ' on' : ''}" data-price="all">全部价格</button>`,
-      ...uniquePrices.map(p => `<button type="button" class="lt-fchip${lolToolsState.priceFilter === p ? ' on' : ''}" data-price="${p}">${p}</button>`)
+      ...uniquePrices.map(p => `<button type="button" class="lt-fchip${lolToolsState.priceFilter === p ? ' on' : ''}" data-price="${p}">${Number(p).toLocaleString('en-US')}</button>`)
     ];
     priceBox.innerHTML = chips.join('');
+    updateScrollFade(priceBox.closest('.lt-filter-row') || priceBox);
   }
   const roleBox = $('ltRoleChips');
   if(roleBox){
     roleBox.innerHTML = LT_ROLES.map(r =>
       `<button type="button" class="lt-fchip${lolToolsState.roleFilter === r.key ? ' on' : ''}" data-role="${r.key}">${r.label}</button>`
     ).join('');
+    updateScrollFade(roleBox.closest('.lt-filter-row') || roleBox);
   }
 }
 
@@ -4344,14 +4631,17 @@ function renderLolCandidates(opts = {}){
   const rawQ = $('ltChampSearch').value || '';
   $('ltChampSearchClear').hidden = rawQ.length === 0;
 
+  const locked = !canEditLolQueue();
   const candEl = $('ltChampCandidates');
   const nextCandSig = [
     rawQ.trim().toLowerCase(),
     lolToolsState.priceAsc ? '1' : '0',
     lolToolsState.priceFilter ?? '',
     lolToolsState.roleFilter,
+    locked ? '1' : '0',
+    ltIconEpoch,
     lolToolsState.priority.join(','),
-    lolToolsState.champions.map(c => `${c.id}:${c.be_price}:${c._short || c.name}`).join(','),
+    lolToolsState.champions.map(c => `${c.id}:${c.be_price}:${c._short || c.name}:${c.tags.join('/')}`).join(','),
   ].join('|');
   if(opts.silent && nextCandSig === ltLastCandSig && candEl.childElementCount > 0){
     return;
@@ -4363,18 +4653,24 @@ function renderLolCandidates(opts = {}){
   const prevCandScroll = candEl.scrollTop;
   const orderById = new Map(lolToolsState.priority.map((id, idx) => [id, idx + 1]));
   const filtered = getFilteredCandidates();
+  const matchEl = $('ltDrawerMatch');
+  if(matchEl){
+    if(!lolToolsState.champions.length) matchEl.textContent = '';
+    else if(filtered.length !== lolToolsState.champions.length) matchEl.textContent = `${filtered.length} / ${lolToolsState.champions.length}`;
+    else matchEl.textContent = `${filtered.length} 位`;
+  }
 
   if(!lolToolsState.champions.length){
-    candEl.innerHTML = '<div class="lt-empty" style="grid-column:1/-1">暂无英雄库，请连接 LOL 客户端后刷新同步</div>';
+    candEl.innerHTML = '<div class="lt-empty" style="grid-column:1/-1">暂无英雄库，请连接 LOL 客户端后自动同步</div>';
   } else if(!filtered.length){
-    candEl.innerHTML = '<div class="lt-empty" style="grid-column:1/-1">当前筛选条件下无匹配英雄（支持中文、全拼、首字母）</div>';
+    candEl.innerHTML = '<div class="lt-empty" style="grid-column:1/-1"><div>当前筛选条件下无匹配英雄（支持中文、全拼、首字母）</div><button type="button" class="btn" id="ltResetCandFilters" style="margin-top:8px">重置筛选</button></div>';
   } else {
     candEl.innerHTML = filtered.map(c => {
       const ord = orderById.get(c.id) || 0;
       const inQueue = ord > 0;
       const shortName = c._short || c.name;
       const fbChar = (shortName || '?').slice(0, 1);
-      const tip = `${c.name} · ${c.be_price} 蓝精萃${inQueue ? `（优先队列第 ${ord} 位，点击移出）` : '（点击加入优先队列）'}`;
+      const tip = `${c.name} · ${Number(c.be_price || 0).toLocaleString('en-US')} 蓝精萃${inQueue ? `（优先队列第 ${ord} 位，点击移出）` : '（点击加入优先队列）'}`;
       const iconUrl = champIconUrl(c.id);
       const imgHtml = iconUrl
         ? `<img class="lt-ava-img" src="${esc(iconUrl)}" alt="" loading="lazy" decoding="async" onload="this.classList.add('loaded')" onerror="this.style.display='none'">`
@@ -4393,6 +4689,9 @@ function renderLolCandidates(opts = {}){
     }).join('');
   }
   candEl.scrollTop = opts.resetCandScroll ? 0 : prevCandScroll;
+  if(opts.focusCandId != null){
+    candEl.querySelector(`.lt-cand[data-id="${opts.focusCandId}"]`)?.focus();
+  }
 }
 
 function renderLolToolsLists(opts = {}){
@@ -4515,8 +4814,15 @@ function applyLolToolsProgress(p){
   const runIdKey = (p.run_id != null && p.run_id !== '') ? String(p.run_id) : null;
 
   if(p.running){
+    if(runIdKey && ltHandledRunIds.has(runIdKey)) return;
+    if(!wasRunning){
+      ltFinishDrag(false);
+      closeLolPicker(false);
+      resetLtClearConfirm();
+    }
     lolToolsState.running = true;
     lolToolsState.lastResult = null;
+    lolToolsState.lastProgress = p;
     if(runIdKey) lolToolsState.activeRunId = runIdKey;
     if(p.stopping) lolToolsState.stopping = true;
     syncLiveEssenceFromProgress(p);
@@ -4537,12 +4843,13 @@ function applyLolToolsProgress(p){
   lolToolsState.running = false;
   lolToolsState.stopping = false;
   lolToolsState.activeRunId = null;
+  lolToolsState.lastProgress = null;
   syncLiveEssenceFromProgress(p);
 
   const failed = Number(p.failed || 0);
   const succeeded = Number(p.succeeded || 0);
   const skipped = Number(p.skipped || 0);
-  const cancelled = !!p.cancelled || /停止|取消/.test(String(p.message || ''));
+  const cancelled = typeof p.cancelled === 'boolean' ? p.cancelled : /停止|取消/.test(String(p.message || ''));
   const status = failed > 0 ? 'error' : cancelled ? 'stopped' : 'done';
   const phaseLabel = failed > 0 ? (succeeded > 0 ? '部分失败' : '执行失败') : cancelled ? '已停止' : '已完成';
   const statParts = [];
@@ -4617,7 +4924,7 @@ async function loadLolToolsLocalConfig(){
 
 let ltRefreshSeq = 0;
 let ltRefreshPending = false;
-let ltPendingSilent = false;
+let ltPendingSilent = true;
 let ltPendingRenderAfterDrag = false;
 let ltLiveSyncTimer = null;
 let ltLiveSyncActive = false;
@@ -4667,11 +4974,14 @@ async function refreshLolTools(opts = {}){
     const rawState = snap.client_state;
     if(snap.client_connected === true || rawState === 'ready'){
       lolToolsState.clientRunning = true;
+    } else if(rawState === 'disconnected'){
+      lolToolsState.clientRunning = false;
     }
     lolToolsState.clientState = rawState
       || (snap.client_connected ? 'ready' : (lolToolsState.clientRunning ? 'launching' : 'disconnected'));
     lolToolsState.connected = lolToolsState.clientState === 'ready' || !!snap.client_connected;
     if(!wasReady && isLolToolsReady()) ltIconEpoch++;
+    if(wasReady && !isLolToolsReady()) lolToolsState.lastResult = null;
     lolToolsState.clientError = snap.client_error || null;
     lolToolsState.blueEssence = snap.blue_essence ?? null;
     lolToolsState.orangeEssence = snap.orange_essence ?? null;
@@ -4745,19 +5055,21 @@ function openLolPicker(){
   renderLolCandidates({ resetCandScroll: true });
   $('ltChampSearch').focus();
 }
-function closeLolPicker(){
+function closeLolPicker(restoreFocus = false){
+  const wasOpen = lolToolsState.drawerOpen;
   lolToolsState.drawerOpen = false;
   $('ltPickerDrawer').hidden = true;
+  if(restoreFocus && wasOpen && $('ltOpenPicker')?.isConnected) $('ltOpenPicker').focus();
 }
 async function openLolTools(){
-  closeLolPicker();
+  closeLolPicker(false);
   resetLtClearConfirm();
   if(!lolToolsState.running && !lolToolsState.lastResult) $('ltProgressBox').hidden = true;
   if(location.hash !== '#lol-tools') location.hash = 'lol-tools';
   else render();
   if(!lolToolsState.configLoaded) await loadLolToolsLocalConfig();
   await refreshLolTools({ silent: true });
-  startLolToolsLiveSync();
+  if($('page-lol-tools').classList.contains('show')) startLolToolsLiveSync();
 }
 function closeLolTools(){
   closeLolPicker();
@@ -4825,7 +5137,7 @@ async function runLolToolAction(command, args = undefined){
 $('openLolTools').addEventListener('click', openLolTools);
 $('closeLolTools').addEventListener('click', closeLolTools);
 $('ltOpenPicker').addEventListener('click', openLolPicker);
-$('ltClosePicker').addEventListener('click', closeLolPicker);
+$('ltClosePicker').addEventListener('click', () => closeLolPicker(true));
 $('ltPriceSort').addEventListener('click', () => {
   lolToolsState.priceAsc = !lolToolsState.priceAsc;
   renderLolCandidates({ resetCandScroll: true });
@@ -4847,8 +5159,13 @@ document.addEventListener('visibilitychange', onLolToolsWake);
 $('ltStopBtn').addEventListener('click', async () => {
   if(!lolToolsState.running || lolToolsState.stopping) return;
   lolToolsState.stopping = true;
-  renderLolProgressCard({ running: true, stopping: true, phase: 'stopping', message: '正在停止当前任务…' });
-  try{ await invoke('lol_tools_stop'); } catch(_){}
+  renderLolProgressCard({ ...(lolToolsState.lastProgress || {}), running: true, stopping: true, phase: 'stopping', message: '正在停止当前任务…' });
+  try{ await invoke('lol_tools_stop'); }
+  catch(e){
+    lolToolsState.stopping = false;
+    renderLolProgressCard(lolToolsState.lastProgress);
+    toast('停止请求失败：' + errText(e), 'err');
+  }
 });
 $('ltDismissResultBtn').addEventListener('click', () => {
   lolToolsState.lastResult = null;
@@ -4882,6 +5199,13 @@ $('ltStopUnaffordable').addEventListener('click', toggleStopUnaffordable);
 $('ltStopUnaffordable').addEventListener('keydown', e => {
   if(e.key === 'Enter' || e.key === ' '){ e.preventDefault(); toggleStopUnaffordable(); }
 });
+document.querySelectorAll('.lt-fill-inline').forEach(wrap => {
+  wrap.addEventListener('click', e => {
+    if(e.target.closest('.toggle')) return;
+    if(wrap.querySelector('#ltFillCheapest')) toggleFillCheapest();
+    else if(wrap.querySelector('#ltStopUnaffordable')) toggleStopUnaffordable();
+  });
+});
 
 /* 清空优先队列：两步内联确认（3s 自动复原） */
 $('ltClearPriority').addEventListener('click', () => {
@@ -4905,6 +5229,11 @@ $('ltClearPriority').addEventListener('click', () => {
 $('ltChampSearch').addEventListener('input', () => renderLolCandidates({ resetCandScroll: true }));
 $('ltChampSearch').addEventListener('keydown', e => {
   if(e.isComposing || e.keyCode === 229) return;
+  if(e.key === 'ArrowDown'){
+    const firstCand = $('ltChampCandidates')?.querySelector('.lt-cand');
+    if(firstCand){ e.preventDefault(); firstCand.focus(); }
+    return;
+  }
   if(e.key !== 'Enter') return;
   e.preventDefault();
   if(!canEditLolQueue()) return;
@@ -4937,7 +5266,7 @@ $('ltRoleChips').addEventListener('click', e => {
   lolToolsState.roleFilter = btn.dataset.role || 'all';
   renderLolCandidates({ resetCandScroll: true });
 });
-/* 筛选条与抽屉已选队列小头像条支持滚轮优雅横滑 */
+/* 筛选条与抽屉已选队列小头像条支持滚轮优雅横滑与左右渐变遮罩 */
 document.querySelectorAll('#ltPickerDrawer .lt-filter-row, #ltDrawerQueueStrip').forEach(row => {
   row.addEventListener('wheel', e => {
     if(row.scrollWidth > row.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)){
@@ -4945,7 +5274,9 @@ document.querySelectorAll('#ltPickerDrawer .lt-filter-row, #ltDrawerQueueStrip')
       row.scrollLeft += e.deltaY;
     }
   }, { passive: false });
+  row.addEventListener('scroll', () => updateScrollFade(row), { passive: true });
 });
+window.addEventListener('resize', refreshAllScrollFades);
 
 /* 抽屉已选队列小头像条：点击快速移出队列 */
 $('ltDrawerQueueStrip').addEventListener('click', e => {
@@ -4958,11 +5289,22 @@ $('ltDrawerQueueStrip').addEventListener('click', e => {
   lolToolsState.priority.splice(idx, 1);
   renderLolPriorityList();
   renderLolCandidates();
+  const nextStripBtns = $('ltDrawerQueueStrip').querySelectorAll('.lt-dq-item:not([disabled])');
+  if(nextStripBtns.length) nextStripBtns[Math.min(idx, nextStripBtns.length - 1)].focus();
+  else $('ltChampSearch')?.focus();
   saveLolToolsConfig();
 });
 
 /* 双向点击：未入队点击加入队尾，已入队再次点击移出队列并即时重算排位号 */
 $('ltChampCandidates').addEventListener('click', e => {
+  if(e.target.closest('#ltResetCandFilters')){
+    $('ltChampSearch').value = '';
+    lolToolsState.priceFilter = null;
+    lolToolsState.roleFilter = 'all';
+    renderLolCandidates({ resetCandScroll: true });
+    $('ltChampSearch')?.focus();
+    return;
+  }
   if(!canEditLolQueue()) return;
   const btn = e.target.closest('.lt-cand');
   if(!btn) return;
@@ -4972,15 +5314,37 @@ $('ltChampCandidates').addEventListener('click', e => {
   if(idx >= 0){
     lolToolsState.priority.splice(idx, 1);
     renderLolPriorityList();
-    renderLolCandidates();
+    renderLolCandidates({ focusCandId: id });
   } else {
     lolToolsState.priority.push(id);
     renderLolPriorityList({ scrollPrioBottom: true, flashId: id });
-    renderLolCandidates();
+    renderLolCandidates({ focusCandId: id });
     const strip = $('ltDrawerQueueStrip');
     if(strip && !strip.hidden) strip.scrollLeft = strip.scrollWidth;
   }
   saveLolToolsConfig();
+});
+/* 候选头像网格四向方向键导航 */
+$('ltChampCandidates').addEventListener('keydown', e => {
+  if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)) return;
+  const btn = e.target.closest('.lt-cand');
+  if(!btn) return;
+  const cards = [...$('ltChampCandidates').querySelectorAll('.lt-cand')];
+  const cur = cards.indexOf(btn);
+  if(cur < 0) return;
+  const cols = Math.max(1, getComputedStyle($('ltChampCandidates')).gridTemplateColumns.split(' ').filter(Boolean).length);
+  let next = cur;
+  if(e.key === 'ArrowLeft') next = cur - 1;
+  else if(e.key === 'ArrowRight') next = cur + 1;
+  else if(e.key === 'ArrowUp'){
+    if(cur - cols < 0){ e.preventDefault(); $('ltChampSearch')?.focus(); return; }
+    next = cur - cols;
+  } else if(e.key === 'ArrowDown') next = cur + cols;
+  if(next >= 0 && next < cards.length){
+    e.preventDefault();
+    cards[next].focus();
+    cards[next].scrollIntoView({ block: 'nearest' });
+  }
 });
 
 /* 优先队列单行操作：置顶 / 上移 / 下移 / 移除 + 恢复键盘焦点 */
@@ -5003,7 +5367,7 @@ $('ltPriorityList').addEventListener('click', e => {
   } else {
     return;
   }
-  renderLolPriorityList(act === 'del' ? {} : { focusPrioId: movedId, restoreFocus: { id: movedId, act } });
+  renderLolPriorityList(act === 'del' ? { restoreFocus: { nextIndex: idx } } : { focusPrioId: movedId, restoreFocus: { id: movedId, act } });
   if(lolToolsState.drawerOpen) renderLolCandidates();
   saveLolToolsConfig();
 });
@@ -5039,7 +5403,10 @@ function ltUpdateDragPosition(clientX, clientY){
   for(const child of list.children){
     if(child.classList.contains('lt-prio-item')){
       const idxEl = child.querySelector('.lt-prio-idx');
-      if(idxEl) idxEl.textContent = String(order);
+      if(idxEl){
+        idxEl.textContent = String(order);
+        idxEl.classList.toggle('top3', order <= 3);
+      }
       if(child === row){
         const pIdx = pill.querySelector('i');
         if(pIdx) pIdx.textContent = `#${order}`;
@@ -5053,13 +5420,13 @@ function ltAutoScrollTick(){
   const { list, lastX, lastY } = ltDrag;
   const r = list.getBoundingClientRect();
   const edge = 26;
+  const prevTop = list.scrollTop;
   if(lastY < r.top + edge){
     list.scrollTop -= Math.max(2, Math.round((r.top + edge - lastY) / 4));
-    ltUpdateDragPosition(lastX, lastY);
   } else if(lastY > r.bottom - edge){
     list.scrollTop += Math.max(2, Math.round((lastY - (r.bottom - edge)) / 4));
-    ltUpdateDragPosition(lastX, lastY);
   }
+  if(list.scrollTop !== prevTop) ltUpdateDragPosition(lastX, lastY);
   ltDrag.raf = requestAnimationFrame(ltAutoScrollTick);
 }
 function ltFinishDrag(commit){
@@ -5158,13 +5525,22 @@ document.addEventListener('keydown', e => {
   for(const [maskId, closeFn] of MODAL_LAYERS){
     const mask = $(maskId);
     if(!mask || !mask.classList.contains('show')) continue;
-    if(e.key === 'Escape'){ e.preventDefault(); closeFn(); return; }
+    if(e.key === 'Escape'){
+      if(maskId === 'backupMask' && backupPasswordAccount && !backupBusy){
+        e.preventDefault();
+        backupPasswordAccount = null; backupPasswordDraft = '';
+        redrawBackupQueue();
+        return;
+      }
+      e.preventDefault(); closeFn(); return;
+    }
     if(e.key === 'Tab'){ trapModalTab(mask, e); return; }
     return;
   }
   if(e.key === 'Escape' && $('page-lol-tools').classList.contains('show')){
     e.preventDefault();
-    if(lolToolsState.drawerOpen) closeLolPicker();
+    if(ltDrag?.started) ltFinishDrag(false);
+    else if(lolToolsState.drawerOpen) closeLolPicker(true);
     else closeLolTools();
   }
 });
@@ -5200,7 +5576,7 @@ async function init(){
   await on('steam-login-finished', e=>loginFinished(e.payload));
   await on('log-appended', e=>{ if(e.payload) onLogAppended(e.payload); });
   await on('logs-cleared',()=>onLogsCleared());
-  await on('update-changed',e=>{++updateRevision;applyUpdate(e.payload);});
+  await on('update-changed',e=>{++updateStatusRev;applyUpdate(e.payload);});
   await on('steam-accounts-changed', ()=>{ refreshAccounts();                  // 模态开着会自动刷新列表
                                              refreshBackup();
                                              refreshStatus().catch(()=>{}); });

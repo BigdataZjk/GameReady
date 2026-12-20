@@ -365,13 +365,7 @@ fn refresh(app: &AppHandle) -> Result<Snapshot, String> {
         cleanup_old_updates(&updates_root, None);
     }
     Ok(mutate(app, |state| {
-        let changed_version = state.snapshot.latest_version.as_deref() != Some(&version);
-        if changed_version { state.snapshot.downloaded_path = None; }
-        if state.snapshot.downloaded_path.is_none() {
-            if let Some(path) = &reused_path {
-                state.snapshot.downloaded_path = Some(path.display().to_string());
-            }
-        }
+        state.snapshot.downloaded_path = reused_path.as_ref().map(|path| path.display().to_string());
         state.snapshot.latest_version = Some(version);
         state.snapshot.available = candidate.is_some();
         state.candidate = candidate;
@@ -416,7 +410,7 @@ fn copy_verified_with_progress(
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     let expected = candidate.asset.size;
-    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_emit: Option<Instant> = None;
     let mut last_pct: u64 = u64::MAX;
     loop {
         let count = source.read(&mut buffer).map_err(|error| classify_io_error("下载更新", &error))?;
@@ -426,8 +420,9 @@ fn copy_verified_with_progress(
         file.write_all(&buffer[..count]).map_err(|error| classify_io_error("保存更新文件", &error))?;
         hash.update(&buffer[..count]);
         let pct = if expected > 0 { total.saturating_mul(100) / expected } else { 0 };
-        if last_emit.elapsed() >= Duration::from_millis(150) || pct >= last_pct.saturating_add(2) || total == expected {
-            last_emit = Instant::now();
+        let due = last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(150));
+        if due || pct >= last_pct.saturating_add(2) || total == expected {
+            last_emit = Some(Instant::now());
             last_pct = pct;
             on_progress(total, expected);
         }

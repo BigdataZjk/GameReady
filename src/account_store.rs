@@ -216,7 +216,8 @@ fn load_locked(path: &Path) -> Result<Store, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Store::default()),
         Err(error) => return Err(format!("读取 {} 失败：{error}", path.file_name().unwrap_or_default().to_string_lossy())),
     };
-    let store: Store = serde_json::from_slice(&bytes).map_err(|_| invalid(path))?;
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let store: Store = serde_json::from_slice(trimmed).map_err(|_| invalid(path))?;
     if store.version != VERSION || !store.backup.as_object().is_some_and(valid_backup_global) { return Err(invalid(path)); }
     let snapshot = backup_value(&store)?;
     apply_backup(&mut Store::default(), &snapshot).map_err(|_| invalid(path))?;

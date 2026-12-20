@@ -93,7 +93,8 @@ fn read(path: &Path) -> Result<Store> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Store::default()),
         Err(_) => return Err(error("local_error", "读取 LOL 账号文件失败，原文件未修改", false)),
     };
-    let store: Store = serde_json::from_slice(&bytes).map_err(|_| error("local_error",
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let store: Store = serde_json::from_slice(trimmed).map_err(|_| error("local_error",
         "Data/lol-accounts.json 格式损坏，原文件已保留", false))?;
     if store.version != 1 { return Err(error("local_error", "LOL 账号文件版本不受支持，原文件已保留", false)); }
     Ok(store)
@@ -188,13 +189,30 @@ fn edit_backup_or_local<T>(action: impl FnOnce(&mut Store) -> Result<T>) -> Resu
     Ok((result, store))
 }
 pub(crate) fn wake_shared_settings() { WAKE.notify_one(); }
+fn dedup_accounts_latest(store: &Store) -> Vec<(String, SavedAccount)> {
+    let mut best: BTreeMap<String, (String, SavedAccount)> = BTreeMap::new();
+    for (name, a) in &store.accounts {
+        let key = name.to_ascii_lowercase();
+        let replace = match best.get(&key) {
+            None => true,
+            Some((_, prev)) => {
+                (a.updated_ms, a.added_order) >= (prev.updated_ms, prev.added_order)
+            }
+        };
+        if replace {
+            best.insert(key, (name.clone(), a.clone()));
+        }
+    }
+    best.into_values().collect()
+}
+
 fn snapshot(store: &Store) -> Snapshot {
     let mut missing = Vec::new();
     let mut queue = Vec::new();
-    for (name, a) in &store.accounts {
-        if !backup::valid_credential(name, &a.password) { missing.push(name.clone()); continue; }
-        if a.synced_digest.as_ref() == Some(&backup::credential_digest(name, &a.password)) { continue; }
-        queue.push(QueueItem { account: name.clone(), source: "已保存账号".into(), ts_ms: a.updated_ms, login_confirmed: false });
+    for (name, a) in dedup_accounts_latest(store) {
+        if !backup::valid_credential(&name, &a.password) { missing.push(name); continue; }
+        if a.synced_digest.as_ref() == Some(&backup::credential_digest(&name, &a.password)) { continue; }
+        queue.push(QueueItem { account: name, source: "已保存账号".into(), ts_ms: a.updated_ms, login_confirmed: false });
     }
     Snapshot { state_version: store.state_version, config: store.config.clone(), config_verified: store.verified,
         missing_password_accounts: missing, unconfirmed_password_accounts: Vec::new(), inventory_error: None,
@@ -216,7 +234,14 @@ fn publish() -> Result<Snapshot> {
 fn changed(store: &mut Store) {
     store.revision = store.revision.saturating_add(1);
     store.failures = 0; store.blocked = false; store.next_retry_ms = 0;
-    store.status = if store.config.enabled { "pending" } else { "disabled" }.into();
+    let has_pending = !batch(store, None).is_empty();
+    store.status = if !store.config.enabled {
+        "disabled"
+    } else if has_pending {
+        "pending"
+    } else {
+        "idle"
+    }.into();
     store.message = "LOL 账号已保存".into();
 }
 fn save_account_at(path: &Path, name: &str, password: &str) -> Result<()> {
@@ -399,10 +424,13 @@ pub async fn lol_backup_test(config: Config) -> Result<TestReport> {
 }
 
 fn batch(store: &Store, target: Option<&str>) -> Vec<(String, String)> {
-    store.accounts.iter().filter(|(name, a)| target.is_none_or(|t| name.eq_ignore_ascii_case(t))
-        && backup::valid_credential(name, &a.password)
-        && a.synced_digest.as_ref() != Some(&backup::credential_digest(name, &a.password)))
-        .map(|(name, a)| (name.clone(), a.password.clone())).collect()
+    dedup_accounts_latest(store)
+        .into_iter()
+        .filter(|(name, a)| target.is_none_or(|t| name.eq_ignore_ascii_case(t))
+            && backup::valid_credential(name, &a.password)
+            && a.synced_digest.as_ref() != Some(&backup::credential_digest(name, &a.password)))
+        .map(|(name, a)| (name, a.password))
+        .collect()
 }
 fn automatic_batch(store: &Store) -> Vec<(String, String)> {
     if store.blocked || now() < store.next_retry_ms { return Vec::new(); }
@@ -480,7 +508,8 @@ fn reconcile_sync_result(
                 SyncConvergence::VerificationWriteFailed
             } else {
                 s.verified = true;
-                s.status = "idle".into();
+                let has_more = !batch(s, None).is_empty();
+                s.status = if has_more { "pending" } else { "idle" }.into();
                 s.message = format!("同步成功：已备份 {} 个 LOL 账号", pending.len());
                 SyncConvergence::Succeeded
             }
@@ -544,7 +573,10 @@ async fn sync(force: bool, account: Option<&str>) -> Result<Snapshot> {
             WAKE.notify_one();
             Err(error("config_changed", "同步期间账号或配置已改变，请重试", false))
         }
-        SyncConvergence::Succeeded => Ok(snap),
+        SyncConvergence::Succeeded => {
+            if has_auto_work(&updated_store) { WAKE.notify_one(); }
+            Ok(snap)
+        }
         SyncConvergence::VerificationWriteFailed => Err(verification.unwrap_err()),
         SyncConvergence::TransferFailed => {
             let e = result.unwrap_err();
@@ -555,8 +587,26 @@ async fn sync(force: bool, account: Option<&str>) -> Result<Snapshot> {
 }
 #[tauri::command]
 pub async fn lol_backup_sync(account: Option<String>) -> Result<Snapshot> { sync(true, account.as_deref()).await }
+fn recover_stuck_syncing(s: &mut Store) -> bool {
+    if s.status != "syncing" {
+        return false;
+    }
+    let has_pending = !batch(s, None).is_empty();
+    s.status = if !s.config.enabled && !has_pending {
+        "disabled".into()
+    } else if has_pending {
+        "pending".into()
+    } else {
+        "idle".into()
+    };
+    s.message = "检测到上次同步未正常结束，已自动恢复状态".into();
+    true
+}
+
 pub fn start(app: tauri::AppHandle) {
     let _ = APP.set(app);
+    // 启动前收敛可能因强杀/崩溃遗留在磁盘的 syncing 状态，避免永久锁死备份 UI
+    let _ = edit_backup_or_local(|s| Ok(recover_stuck_syncing(s)));
     tauri::async_runtime::spawn(async {
         loop {
             let sync_result = sync(false, None).await;

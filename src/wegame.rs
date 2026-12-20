@@ -71,7 +71,10 @@ fn same_point(a: POINT, b: POINT) -> bool { a.x == b.x && a.y == b.y }
 
 struct Budget(Instant);
 impl Budget {
-    fn new() -> Self { Self(Instant::now() + Duration::from_secs(5)) }
+    fn for_chars(chars: usize) -> Self {
+        let extra_ms = (chars as u64).saturating_mul(40).min(12_000);
+        Self(Instant::now() + Duration::from_millis(6_000 + extra_ms))
+    }
     fn check(&self) -> Result<()> {
         if Instant::now() >= self.0 { return Err("填入超时，已停止；请检查 WeGame 当前内容后重试".into()); }
         if unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } < 0 { return Err("已取消填入，请检查 WeGame 当前内容".into()); }
@@ -297,7 +300,7 @@ fn restore(root: HWND, root_pid: u32, processes: &[ProcessGuard], budget: &Budge
             wait_for_window(root, root_pid, processes, budget, || {
                 let mut current = RECT::default();
                 unsafe { GetWindowRect(root, &mut current) }.map_err(|_| LOST_TARGET.to_string())?;
-                Ok(current.left == x && current.top == y)
+                Ok((current.left - x).abs() <= 4 && (current.top - y).abs() <= 4)
             })?;
         }
     }
@@ -580,7 +583,7 @@ pub fn fill_credentials(account: &str, password: &str) -> Result<FillOutcome> {
     let _component_lock = crate::wegame_component::lock_operation()?;
     if !valid_account(account) { return Err("当前已适配 WeGame 的 QQ 数字账号登录页，需要 5–12 位数字账号；未修改输入框".into()); }
     if !valid_text(password) { return Err("自动填入支持 128 个以内的可打印英文、数字和符号密码，未修改输入框".into()); }
-    let budget = Budget::new();
+    let budget = Budget::for_chars(account.chars().count() + password.chars().count());
     budget.check()?;
     // Missing/busy drivers fail before discovering or restoring any window.
     with_keyboard(Keyboard::open, |mut device| {

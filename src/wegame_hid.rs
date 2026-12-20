@@ -109,9 +109,10 @@ impl Keyboard {
                 None, Some(&mut info)) }.is_err() || !expected_root(info.DevInst) { continue; }
             root_seen = true;
             let path = unsafe { PCWSTR((*detail).DevicePath.as_ptr()) };
-            let handle = unsafe { CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None) }
-                .map_err(|_| "虚拟键盘接口不可用或被占用，请关闭其他输入工具后重试".to_string())?;
+            let Ok(handle) = (unsafe { CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None) }) else {
+                continue;
+            };
             let handle = Handle(handle);
             if expected_collection(handle.0) {
                 let path = unsafe { path.to_string() }.map_err(|_| "HID 设备路径无效".to_string())?;
